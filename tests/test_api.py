@@ -699,6 +699,8 @@ def test_admin_pages_are_for_the_admin_only(client):
     users = {u["email"]: u for u in client.get("/api/admin/users").json()}
     assert (users["anna@example.com"]["journeys"], users["anna@example.com"]["days"]) == (1, 2)
     assert users[ADMIN[0]]["is_admin"]
+    assert "created_at" not in users[ADMIN[0]]
+    assert users["anna@example.com"]["created_at"]
     [journey] = client.get("/api/admin/trips").json()
     assert (journey["id"], journey["owner_email"], journey["days"], journey["cost_usd"]) == (
         "j1",
@@ -769,6 +771,39 @@ def test_the_shared_demo_account_learns_nothing_from_its_visitors(client, pipeli
     assert not client.get("/api/me").json()["user"]["is_demo"]
     assert _journey_data(client.post("/api/plan", json=THREE_DAYS))["learned"]
     assert pipeline.calls[-1]["memory"] == []
+
+
+def test_manual_admin_survives_restarts_and_config_rotation(tmp_path, monkeypatch, pipeline):
+    _fresh_throttles(monkeypatch)
+    no_admin = _settings(tmp_path, admin_email="", admin_password="")
+    monkeypatch.setattr(main, "settings", no_admin)
+    with TestClient(main.app) as client:
+        user = _register(client)
+        assert client.get("/api/admin/users").status_code == 403
+        client.portal.call(lambda: main.app.state.store.update_user(user["id"], is_admin=True))
+        session = client.cookies.get("progulka_session")
+
+    for settings in (no_admin, _settings(tmp_path), no_admin):
+        monkeypatch.setattr(main, "settings", settings)
+        with TestClient(main.app) as client:
+            client.cookies.set("progulka_session", session)
+            assert client.get("/api/me").json()["user"]["is_admin"]
+            response = client.get("/api/admin/users")
+            assert response.status_code == 200
+            users = {u["email"]: u for u in response.json()}
+            assert "created_at" not in users[user["email"]]
+            assert users[DEMO[0]]["created_at"] and not users[DEMO[0]]["is_admin"]
+            if ADMIN[0] in users:
+                seeded = users[ADMIN[0]]
+                assert seeded["is_admin"] == bool(settings.admin_email)
+                assert ("created_at" in seeded) == (not seeded["is_admin"])
+
+    with TestClient(main.app) as client:
+        assert _login(client, user["email"], PASSWORD).json()["user"]["is_admin"]
+        client.portal.call(lambda: main.app.state.store.update_user(user["id"], is_admin=False))
+    with TestClient(main.app) as client:
+        assert not _login(client, user["email"], PASSWORD).json()["user"]["is_admin"]
+        assert client.get("/api/admin/users").status_code == 403
 
 
 def test_admin_rights_follow_the_env_across_restarts(tmp_path, monkeypatch, pipeline):

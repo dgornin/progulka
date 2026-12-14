@@ -86,6 +86,16 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
+class ConfiguredAdmin(Base):
+    """Only roles granted through startup configuration follow ADMIN_EMAIL rotation."""
+
+    __tablename__ = "configured_admins"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+
+
 class AuthSession(Base):
     __tablename__ = "auth_sessions"
 

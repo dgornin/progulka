@@ -159,7 +159,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     admin = settings.admin_email if settings.admin_email and settings.admin_password else None
     if admin:
         await seed_account(store, admin, settings.admin_password, "Администратор", is_admin=True)
-    await store.revoke_admins(keep=admin)
+    await store.sync_configured_admin(admin)
     # Every deploy restarts the app; today's budget must not start from zero again.
     limits.spend(await store.llm_cost_since(today_start()))
     app.state.store = store
@@ -494,7 +494,7 @@ async def admin_stats(_admin: AdminDep, store: StoreDep) -> dict[str, Any]:
     }
 
 
-@app.get("/api/admin/users")
+@app.get("/api/admin/users", response_model_exclude_none=True)
 async def admin_users(_admin: AdminDep, store: StoreDep) -> list[AdminUser]:
     return await store.admin_users()
 
