@@ -30,13 +30,22 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent.memory import fact_key
 from app.agent.tools import ResearchState
-from app.db import FACT_COLUMN_CHARS, AuthSession, MemoryFact, PlanningGroup, User, utcnow
+from app.db import (
+    FACT_COLUMN_CHARS,
+    AgentTrace,
+    AuthSession,
+    MemoryFact,
+    PlanningGroup,
+    User,
+    utcnow,
+)
 from app.db import Day as DayRow
 from app.db import Journey as JourneyRow
 from app.groups import GroupStore, shared_journeys
 from app.models import Clarification, DayOutline, GeoPoint, HourWeather, Plan, TripBrief
 from app.pipeline import DayRun, Journey
 from app.profile import Profile, WalkPreferences
+from app.traces import TraceStore
 
 # Old facts give way to new ones: the profile is the stable part, memory is recent.
 MAX_MEMORY_FACTS = 50
@@ -171,11 +180,18 @@ def today_start() -> datetime:
     return datetime.combine(utcnow().date(), time(), tzinfo=UTC)
 
 
+# Preserve pre-tracing history. Count failed attempts, preflights and deleted
+# journeys from traces without charging any saved journey twice.
+_EXTRA = AgentTrace.accounted.is_(False) | AgentTrace.journey_id.is_(None)
+_EXTRA_COST = select(func.coalesce(func.sum(AgentTrace.cost_usd), 0.0)).where(_EXTRA)
+
+
 class Store:
     def __init__(self, engine: AsyncEngine):
         # Rows are read after their transaction commits: nothing may lazy-load later.
         self._db = async_sessionmaker(engine, expire_on_commit=False)
         self.groups = GroupStore(self._db)
+        self.traces = TraceStore(self._db)
 
     # --- accounts and login sessions ---
 
@@ -493,8 +509,9 @@ class Store:
     # --- admin ---
 
     async def llm_cost_since(self, since: datetime) -> float:
-        """LLM spend of the saved runs since `since` (failed runs are not saved)."""
+        """LLM spend since `since`, including runs without a saved journey."""
         async with self._db() as s:
+            extra = await s.scalar(_EXTRA_COST.where(AgentTrace.finished_at >= since))
             histories = await s.scalars(
                 select(JourneyRow.history).where(JourneyRow.updated_at >= since)
             )
@@ -505,7 +522,7 @@ class Store:
                     for entry in _HISTORY.validate_python(history)
                     if entry.at >= since
                 ),
-                0.0,
+                extra,
             )
 
     async def totals(self) -> dict[str, int | float]:
@@ -521,6 +538,7 @@ class Store:
                     ).select_from(JourneyRow)
                 )
             ).one()
+            cost_total += await s.scalar(_EXTRA_COST)
             days, days_today = (
                 await s.execute(
                     select(func.count(), new)
@@ -557,7 +575,8 @@ class Store:
                     User,
                     func.coalesce(journeys.c.journeys, 0),
                     func.coalesce(days.c.days, 0),
-                    func.coalesce(journeys.c.cost_usd, 0.0),
+                    func.coalesce(journeys.c.cost_usd, 0.0)
+                    + _EXTRA_COST.where(AgentTrace.user_id == User.id).scalar_subquery(),
                 )
                 .outerjoin(journeys, journeys.c.user_id == User.id)
                 .outerjoin(days, days.c.user_id == User.id)

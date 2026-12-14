@@ -9,8 +9,8 @@ Every limit is off at 0, the default, so local runs are unaffected; the server's
 turns them on. A refused request never starts the pipeline, so it costs nothing.
 Speech transcription spends the same key: it counts toward the daily budget and is
 refused once the budget is spent, but it is a single short call, so it takes no run
-slot and has a per-address window of its own (app/main.py). Its spend is not saved
-with a journey, so a restart forgets it: fractions of a cent per minute of speech.
+slot and has a per-address window of its own (app/main.py). On restart we restore
+spend from journey histories plus runs not covered there, including speech and interviews.
 
 The limits are per address, not per account: registration is free, so an account is
 not a scarce resource, and a limit per account would not bound the spend. The one

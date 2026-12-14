@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Прогулка · Оценка маршрутов</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:24px;max-width:1070px;font:16px/1.5 system-ui;color:#242321;background:#faf9f6}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{color:#99502a;font-size:14px;font-weight:650}
+h1,h2{font-family:Georgia,serif;margin:12px 0;line-height:1.15}
+h1{font-size:clamp(26px,4vw,36px)}h2{font-size:22px}
+p{margin:10px 0}
+progress{width:100%;height:8px;accent-color:#176e56}
+#request{font-size:18px;margin:18px 0}
+main{display:grid;grid-template-columns:1fr 1.15fr;gap:18px;margin:20px 0}
+section{padding:10px 22px 18px;background:white;border-radius:16px;border:1px solid #e6e1d9}
+ol{padding-left:24px}li{padding:2px 0}li::marker{font-size:14px;color:#846644}
+.row{border-top:1px solid #eee8e0;padding:14px 0;gap:8px}
+.row strong{display:block;font-weight:550}
+small,#hint{color:#67635e}.avoid{color:#ae3e24}
+button{border:1px solid #d6d3cd;border-radius:8px;background:white;color:inherit;font:inherit;cursor:pointer;padding:7px 12px}
+button:disabled{opacity:.5;cursor:default}
+button[aria-pressed=true],#download:not(:disabled){background:#176e56;color:white;border-color:#176e56}
+button:hover:not(:disabled){border-color:#176e56}
+.choices{display:flex;gap:5px}
+#download{margin-left:auto}
+@media(max-width:780px){main{grid-template-columns:1fr}body{padding:16px}#download{margin:0}}
+</style>
+<header><span>ПРОГУЛКА / РУЧНАЯ ОЦЕНКА</span><span id="counter"></span></header>
+<progress id="progress"></progress>
+<h1>Что есть в маршруте?</h1>
+<p>«Да» означает, что есть подходящая остановка. Для запрета «да» означает нарушение.
+Если совпадений нет, выберите «Нет». Если по названию судить трудно, выберите «Неясно».</p>
+<p id="request"></p>
+<main>
+<section><h2>Остановки</h2><ol id="stops"></ol></section>
+<section><h2>Критерии</h2><div id="criteria"></div></section>
+</main>
+<footer>
+<button id="prev">← Назад</button><button id="next">Дальше →</button>
+<button id="download" disabled>Скачать разметку</button>
+</footer>
+<p id="hint" role="status"></p>
+<script>
+const routes = __ROUTES__;
+const el = id => document.getElementById(id);
+const labels = {};
+const answers = [["yes", "Да"], ["no", "Нет"], ["unsure", "Неясно"]];
+let index = 0;
+function node(tag, value) {
+  const item = document.createElement(tag);
+  item.textContent = value;
+  return item;
+}
+function update() {
+  const done = routes.filter(r => labels[r.id]?.every(Boolean)).length;
+  el("progress").max = routes.length;
+  el("progress").value = done;
+  el("counter").textContent = "Маршрут " + (index + 1) + " из " + routes.length + " · Готово " + done;
+  el("download").disabled = done < routes.length;
+  el("hint").textContent = done === routes.length
+    ? "Разметка готова. Скачайте labels.json перед закрытием."
+    : "Ответы хранятся во вкладке до перезагрузки. Скачивание станет доступно после оценки всех маршрутов.";
+}
+function show() {
+  const route = routes[index];
+  const values = labels[route.id] ??= Array(route.criteria.length).fill(null);
+  el("request").textContent = route.request;
+  el("stops").replaceChildren(...route.stops.map(stop => node("li", stop.name)));
+  el("criteria").replaceChildren(...route.criteria.map((criterion, i) => {
+    const row = node("div", "");
+    row.className = "row";
+    const title = node("div", "");
+    const avoid = criterion.kind === "avoid";
+    const tag = node("small", avoid ? "Запрет" : "Интерес");
+    if (avoid) tag.className = "avoid";
+    title.append(tag, node("strong", criterion.topic));
+    const choices = node("div", "");
+    choices.className = "choices";
+    choices.setAttribute("role", "group");
+    choices.setAttribute("aria-label", criterion.topic);
+    for (const [value, label] of answers) {
+      const button = node("button", label);
+      button.setAttribute("aria-pressed", values[i] === value);
+      button.onclick = () => {
+        values[i] = value;
+        for (const option of choices.children) option.setAttribute("aria-pressed", option === button);
+        update();
+      };
+      choices.append(button);
+    }
+    row.append(title, choices);
+    return row;
+  }));
+  el("prev").disabled = index === 0;
+  el("next").disabled = index === routes.length - 1;
+  update();
+}
+el("next").onclick = () => { index++; show(); scrollTo(0, 0); };
+el("prev").onclick = () => { index--; show(); scrollTo(0, 0); };
+el("download").onclick = () => {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(labels)], {type:"application/json"}));
+  link.download = "labels.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+show();
+</script>
+</html>

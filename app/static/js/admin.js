@@ -5,6 +5,7 @@
  */
 
 import { ApiError, api, requireUser } from "./api.js";
+import { traces } from "./traces.js";
 import { renderNav } from "./nav.js";
 import { ago, h, plural, usd } from "./ui.js";
 
@@ -44,7 +45,6 @@ function slots(running, max) {
 // Every limit is off at 0 (app/limits.py), so 0 reads "no limit", not "nothing allowed".
 function tiles(stats) {
   const { limits } = stats;
-  const perJourney = stats.journeys ? usd(stats.llm_cost_total / stats.journeys) : null;
   const budget = limits.daily_budget_usd;
   const slotsMax = limits.max_concurrent;
   return h(
@@ -59,7 +59,7 @@ function tiles(stats) {
     budget
       ? tile("LLM сегодня", usd(stats.llm_cost_today), `из ${usd(budget)} дневного бюджета`, meter(stats.llm_cost_today, budget))
       : tile("LLM сегодня", usd(stats.llm_cost_today), "дневной бюджет не ограничен"),
-    tile("LLM за всё время", usd(stats.llm_cost_total), perJourney ? `≈ ${perJourney} за путешествие` : null),
+    tile("LLM за всё время", usd(stats.llm_cost_total), "с учётом уточнений, голоса и ошибок"),
     slotsMax
       ? tile("Агентов сейчас", `${limits.running} из ${slotsMax}`, "одновременных прогонов", slots(limits.running, slotsMax))
       : tile("Агентов сейчас", number(limits.running), "одновременных прогонов, без лимита"),
@@ -139,6 +139,7 @@ async function load() {
     ]);
     root.replaceChildren(
       tiles(stats),
+      traces(users),
       table("Пользователи", USER_COLUMNS, users),
       table("Последние путешествия", TRIP_COLUMNS, trips),
     );

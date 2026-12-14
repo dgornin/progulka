@@ -331,7 +331,13 @@ async def plan_journey(
             if len(days) == 1:
                 raise
             failures.append(e)
-            await stage(day_emit, "research", "done", "Поиск прерван: LLM-провайдер не ответил")
+            await stage(
+                day_emit,
+                "research",
+                "done",
+                "Поиск прерван: LLM-провайдер не ответил",
+                {"stop_reason": "llm_error"},
+            )
             await day_emit(
                 _warning(f"День {i + 1}: LLM-провайдер не ответил, соберу день из мест других дней")
             )
@@ -1050,12 +1056,24 @@ async def _build_checked(
         except LLMError:
             # Raised only for a day with no shortlist of its own, built from the other
             # days' places: it keeps the route as built, the validator's errors shown.
-            await stage(emit, "repair", "done", "Исправить не удалось: LLM-провайдер не ответил")
+            await stage(
+                emit,
+                "repair",
+                "done",
+                "Исправить не удалось: LLM-провайдер не ответил",
+                {"stop_reason": "llm_error"},
+            )
         else:
             if allowed is not None:
                 allowed = allowed | (set(day.state.shortlist) - before)
             plan = await _build(day, emit, borrowed, allowed)
-            await stage(emit, "repair", "done", "Исправление завершено", {"steps": result.steps})
+            await stage(
+                emit,
+                "repair",
+                "done",
+                "Исправление завершено",
+                {"steps": result.steps, "stop_reason": result.stop_reason},
+            )
     if not plan.stops:
         raise PipelineError(
             "Не удалось собрать маршрут: ни одно найденное место не подошло. "
