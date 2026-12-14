@@ -21,7 +21,7 @@ OpenStreetMap, Википедии и Wikivoyage, а код проверяет ч
 из личных запросов и правок.
 
 [Открыть демо](https://51-250-78-77.sslip.io/) · [Запустить локально](#запуск-в-docker) ·
-[Пройти сценарий с двумя аккаунтами](docs/planning.md) · [API](#api)
+[Деплой на сервер](#деплой-на-сервер) · [Пройти сценарий с двумя аккаунтами](docs/planning.md) · [API](#api)
 
 Для совместной поездки нужны **два личных аккаунта**. Общий демо-аккаунт
 подходит для индивидуального планирования. Демо обновляется вручную из `main`.
@@ -399,63 +399,171 @@ docker compose up --build
 
 ## Деплой на сервер
 
-### Ручной запуск из GitHub Actions
+### Как выпустить новую версию
 
-1. На сервере нужны Git, Bash, Docker с Compose v2 и доступ к репозиторию.
-   Для первой установки клонируйте репозиторий, перейдите на `main` и скопируйте
-   `.env.example` в `.env`. В существующем клоне сохраните текущую конфигурацию,
-   `./data` и `./.cache`. Укажите домен, аккаунты и лимиты. Оставьте
-   `DEEPSEEK_API_KEY` пустым. Для голосового ввода можно сохранить прежний `API_KEY`.
-2. В [Settings → Environments](https://github.com/dgornin/progulka/settings/environments)
-   создайте окружение `production` и разрешите деплой только из ветки `main`.
-   [Правила окружения](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
-   ограничивают доступ к секретам. Добавьте следующие значения.
+Для уже настроенной ВМ используйте [Deploy to Production](https://github.com/dgornin/progulka/actions/workflows/deploy.yml).
+Для нового сервера сначала выполните [первичную настройку](#первичная-настройка-вм).
+
+1. Слейте PR в `main` и дождитесь успешного CI. Слияние само по себе не обновляет сервер.
+2. Перед обновлением сохраните [резервную копию базы](#резервная-копия-и-диагностика).
+   При первом запуске базы ещё нет, этот шаг можно пропустить.
+3. В **Actions → Deploy to Production** нажмите **Run workflow**, выберите ветку
+   **main** и [подтвердите запуск](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
+   Дождитесь зелёного статуса задания `deploy`.
+4. Откройте [проверку состояния демо](https://51-250-78-77.sslip.io/api/health)
+   или `https://<ваш-домен>/api/health`. Ожидаемые поля — `"status": "ok"` и
+   `"model": "deepseek-flash"`. Значение `"voice": false` нормально без OpenRouter.
+   Проверьте вход в кабинет и открытие сохранённой поездки. Для проверки групп
+   откройте [схему API](https://51-250-78-77.sslip.io/docs) и найдите `POST /api/groups`.
+
+[Workflow](.github/workflows/deploy.yml) подключается к ВМ по SSH и сверяет коммит
+с текущим `origin/main`. Он обновляет клон только при отсутствии правок отслеживаемых
+файлов и только если можно перейти к новой версии без слияния веток.
+[Скрипт запуска](deploy/activate.sh) собирает образ, запускает приложение и Caddy
+через [Docker Compose](docker-compose.prod.yml) и проверяет `/api/health` внутри
+контейнера. Внешняя проверка из шага 4 дополнительно проверяет DNS и HTTPS.
+Обе проверки бесплатны. Для проверки ключа DeepSeek нужно построить маршрут,
+это платный вызов модели.
+
+**При смене ключа или настроек ВМ повторно запустите workflow.** Ключ DeepSeek
+приходит по SSH на этапе запуска контейнера. Он не попадает в образ и серверный
+`.env`, но доступен администратору Docker. Ручной `docker compose up` без ключа
+может пересоздать контейнер с пустым `DEEPSEEK_API_KEY`.
+
+### Первичная настройка ВМ
+
+Для примера возьмём Ubuntu 24.04, пользователя `ubuntu` и каталог
+`/home/ubuntu/progulka`. Достаточно одной ВМ с постоянным публичным IP.
+Создайте DNS-запись типа A с публичным IP ВМ, откройте TCP-порты 80 и 443 для сайта
+и обеспечьте доступ по SSH с вашего компьютера и из GitHub Actions.
+[Caddy](https://caddyserver.com/docs/automatic-https) получает сертификат
+и передаёт запросы приложению по внутренней сети Docker. Для учебного демо
+используется имя `51-250-78-77.sslip.io`, которое уже указывает на IP этой ВМ.
+Приложение слушает порт 8000 внутри сети Docker. Данные SQLite лежат на диске ВМ.
+
+**На новой ВМ** войдите под пользователем деплоя и установите
+[пакеты Ubuntu](https://packages.ubuntu.com/search?keywords=docker&suite=noble).
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git nano sqlite3 docker.io docker-compose-v2 docker-buildx
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+```
+
+[Группа docker](https://docs.docker.com/engine/install/linux-postinstall/) даёт
+права уровня root. Используйте доверенную учётную запись. Выйдите из SSH и войдите
+заново, чтобы применилось членство в группе. Команды Docker должны работать без
+`sudo`, как при запуске из Actions.
+
+```bash
+docker info >/dev/null
+docker compose version
+git clone --branch main https://github.com/dgornin/progulka.git "$HOME/progulka"
+cd "$HOME/progulka"
+git ls-remote --exit-code origin refs/heads/main
+pwd
+install -m 600 .env.example .env
+nano .env
+```
+
+Используйте путь из `pwd` как `DEPLOY_PATH`. Для закрытого репозитория заранее
+настройте на ВМ доступ к GitHub на чтение без запроса пароля. На действующем
+сервере оставьте существующий клон, `.env`, `data/` и `.cache/` на месте.
+
+В `.env` укажите собственный домен без `https://`, включите лимиты и оставьте
+ключ DeepSeek пустым. Пример для учебного демо с бюджетом 2 доллара в сутки.
+
+```dotenv
+SITE_ADDRESS=51-250-78-77.sslip.io
+DEEPSEEK_API_KEY=
+RATE_LIMIT_PER_HOUR=10
+DAILY_BUDGET_USD=2
+MAX_CONCURRENT_RUNS=3
+```
+
+Значение `0` отключает соответствующий лимит. Если публичный демо-вход не нужен,
+при первой установке очистите `DEMO_EMAIL` и `DEMO_PASSWORD`. Для доступа к
+`/app/admin` задайте отдельные `ADMIN_EMAIL` и `ADMIN_PASSWORD`. Голосовой ввод
+требует ключ OpenRouter в `API_KEY`. Оставьте `DATA_DIR`, `DATABASE_URL` и
+`CACHE_DIR` закомментированными для стандартных томов Docker.
+
+### SSH и настройки GitHub
+
+**На своём компьютере** создайте отдельную пару ключей для Actions, если её ещё
+нет. Замените `host` на IP или DNS-имя ВМ. Для копирования публичного ключа
+понадобится уже работающий вход по SSH. Workflow использует ключ без пароля.
+
+```bash
+host=51.250.78.77
+ssh-keygen -t ed25519 -N '' -f ~/.ssh/progulka_actions -C github-actions-progulka
+ssh-copy-id -i ~/.ssh/progulka_actions.pub "ubuntu@$host"
+ssh -o IdentitiesOnly=yes -i ~/.ssh/progulka_actions "ubuntu@$host" 'docker info >/dev/null && docker compose version'
+```
+
+**В доверенной консоли ВМ** получите запись с публичным ключом хоста. Подставьте
+точное значение `DEPLOY_HOST`. Если порт отличается от 22, используйте
+`[host]:port` в первом поле. Скопируйте всю строку в `DEPLOY_KNOWN_HOSTS`.
+
+```bash
+host=51.250.78.77
+awk -v host="$host" '{print host, $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+**В GitHub** откройте [Settings → Environments](https://github.com/dgornin/progulka/settings/environments).
+Создайте окружение `production` и в [правилах деплоя](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+разрешите только ветку `main`. SSH-секреты и переменные задайте в этом окружении.
+Если ключ DeepSeek нужен только для деплоя, храните его в `production`.
+Добавьте его в [Repository secrets](https://github.com/dgornin/progulka/settings/secrets/actions),
+если им также пользуется [оценка маршрутов](#оценка-маршрутов-через-deepseek).
+Этот второй workflow выполняется вне `production`. Достаточно одного секрета на уровне репозитория для обоих запусков.
 
 | Тип | Имя | Значение |
 |---|---|---|
 | Secret | `DEEPSEEK_API_KEY` | Ключ DeepSeek Platform одной строкой |
-| Secret | `DEPLOY_SSH_KEY` | Отдельный приватный SSH-ключ для деплоя. Соответствующий публичный ключ должен быть разрешён на сервере |
-| Secret | `DEPLOY_KNOWN_HOSTS` | Проверенная запись known_hosts для сервера. Для нестандартного порта задайте хост в виде `[host]:port` |
-| Variable | `DEPLOY_HOST` | DNS-имя или IP сервера |
-| Variable | `DEPLOY_USER` | Пользователь SSH с доступом к клону и Docker |
-| Variable | `DEPLOY_PATH` | Абсолютный путь к корню клона на сервере |
-| Variable | `DEPLOY_PORT` | Необязательно, SSH-порт, по умолчанию 22 |
+| Secret | `DEPLOY_SSH_KEY` | Содержимое приватного файла `~/.ssh/progulka_actions` целиком, включая первую и последнюю строки |
+| Secret | `DEPLOY_KNOWN_HOSTS` | Проверенная строка с публичным ключом ВМ из предыдущего шага |
+| Variable | `DEPLOY_HOST` | DNS-имя или IP ВМ без схемы и порта |
+| Variable | `DEPLOY_USER` | Пользователь SSH, в примере `ubuntu` |
+| Variable | `DEPLOY_PATH` | Абсолютный путь к клону, в примере `/home/ubuntu/progulka` |
+| Variable | `DEPLOY_PORT` | Необязательно, SSH-порт, по умолчанию `22` |
 
-После слияния в `main` откройте **Actions → Deploy to Production → Run workflow** и выберите
-`main`. [Ручной запуск](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
-не выполняется на push или PR. Проверки CI используют фиктивный ключ.
+Теперь выполните [первый релиз](#как-выпустить-новую-версию).
 
-Workflow проверяет SSH-ключ хоста, ветку, отсутствие правок отслеживаемых
-файлов и совпадение выбранного коммита с актуальным `origin/main`. Затем обновляет
-клон через fast-forward, собирает образ и передаёт ключ через SSH в окружение
-контейнера при запуске. Секрет не записывается в серверный `.env` или образ.
-Администратор Docker может прочитать окружение контейнера. После смены ключа
-запустите workflow снова. Повторное создание контейнера вручную без секрета
-может вернуть старый режим или остановить запуск.
+### Резервная копия и диагностика
 
-После старта `deploy/activate.sh` проверяет `/api/health` и имя модели. Проверка
-не расходует токены и не подтверждает действительность ключа. При ошибке workflow
-завершается без автоматического отката.
+При стандартной конфигурации SQLite хранит аккаунты, поездки, группы, пожелания
+и трейсы в `./data/progulka.db`. При старте приложение обновляет схему автоматически.
+Пересоздание контейнера сохраняет базу, но сбрасывает незавершённые диалоги уточнений.
+На ВМ из корня клона сделайте [копию SQLite](https://www.sqlite.org/cli.html)
+и сохраните её также вне ВМ.
 
-`docker-compose.prod.yml` публикует наружу только [Caddy](https://caddyserver.com) (`deploy/Caddyfile`):
-он сам получает HTTPS-сертификат для `SITE_ADDRESS` и проксирует запросы в приложение,
-не буферизуя поток событий агента. На учебной ВМ используется
-`SITE_ADDRESS=51-250-78-77.sslip.io`. На своём сервере укажите адрес,
-который указывает на вашу ВМ. Ссылки-приглашения используют адрес сайта,
-открытого организатором. Ссылка с `localhost` подойдёт для проверки на
-одном компьютере в двух браузерах.
+```bash
+mkdir -p -m 700 "$HOME/progulka-backups"
+backup="$HOME/progulka-backups/progulka-$(date -u +%Y%m%dT%H%M%SZ).db"
+sudo sqlite3 -readonly ./data/progulka.db ".backup '$backup'"
+sudo sqlite3 -readonly "$backup" 'PRAGMA quick_check;'
+```
 
-SQLite хранит аккаунты, поездки, группы, пожелания и трейсы в `./data/progulka.db`.
-Перед обновлением сделайте резервную копию базы. При первом запуске новой
-версии `create_schema` автоматически создаёт таблицы групп и `agent_traces`. Существующие поездки
-остаются личными до создания группы. Дополнительные секреты для групп и
-уточнений не требуются. Паузы в диалогах при перезапуске сбрасываются.
+Ожидаемый результат проверки — `ok`. Для диагностики выполните на ВМ из корня клона
+следующие команды.
 
-После релиза проверьте [состояние приложения](https://51-250-78-77.sslip.io/api/health)
-и [схему API](https://51-250-78-77.sslip.io/docs). В версии с совместным
-планированием есть `POST /api/groups`. Включите на публичном сервере
-лимиты из `.env.example`. Групповая перестройка расходует общий дневной
-бюджет и учитывается как один запуск с адреса организатора.
+```bash
+git status -sb
+git log -1 --oneline
+docker compose -f docker-compose.prod.yml ps
+docker compose -f docker-compose.prod.yml logs --tail=100 progulka caddy
+```
+
+- **`main has changed`** — пока шёл запуск, в `main` появился новый коммит.
+  Запустите новый workflow на актуальной ветке.
+- **`Host key verification failed`** — проверьте хост и порт. После пересоздания ВМ
+  повторно получите ключ из доверенной консоли и обновите `DEPLOY_KNOWN_HOSTS`.
+- **Внутренняя проверка прошла, сайт недоступен** — сверьте `SITE_ADDRESS`, DNS,
+  порты 80 и 443 и логи Caddy.
+- **Релиз завершился ошибкой** — автоматического отката нет. Проверьте состояние
+  контейнеров. Для возврата к предыдущему коду отмените проблемные изменения
+  через PR в `main` и повторите деплой. Отмена кода не восстанавливает базу из копии.
 
 ## Локальный запуск и тесты
 
