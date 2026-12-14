@@ -11,6 +11,11 @@ See README.md for architecture and docs/planning.md for the two-account walkthro
 ## Where things are
 - `app/main.py`, `auth.py`, `limits.py`: HTTP pages and API, accounts and sessions, public-deploy limits.
 - `app/db.py` and `app/store.py` persist accounts, sessions, trips, groups and memory.
+- `app/traces.py` persists allowlisted event metadata for `/app/admin`. Keep prompts, raw
+  event bodies, tool arguments, exception text and personal data out of timelines.
+  Journey history already bills successful runs. Only add uncovered trace costs.
+- `eval/judge.py` evaluates saved routes with DeepSeek and compares labels from the
+  blind HTML form. Only `run` spends money. Keep labels and predictions independent.
 - `app/group_api.py` exposes invitations and membership. `app/groups.py` implements
   visibility, one-use links and wishes. `app/main.py` runs the group replan stream.
 - `app/pipeline.py`, `personalization.py`, `profile.py`, `models.py`: the fixed pipeline,
@@ -61,6 +66,7 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/ruff check app tests eval && .venv/bin/ruff format --check app tests eval
 .venv/bin/uvicorn app.main:app --reload                  # http://localhost:8000
 docker compose up --build                                # the same app in the production image
+.venv/bin/python -m eval.judge prepare --out .data/review  # offline annotation form
 .venv/bin/python -m eval.run_eval [--model M] [--only id,id]   # calls the provider: costs money
 ```
 

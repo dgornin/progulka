@@ -464,3 +464,35 @@ button.chip-suggest { min-height: 34px; padding: 4px 12px; border-style: dashed;
 .trip-draft strong { font: 600 1.4rem/1.2 var(--serif); }
 .trip-draft span:last-child { grid-column: 2; grid-row: 1 / 4; align-self: center; font-size: 1.6rem; color: var(--route); }
 .trip-meta .tag { margin-left: 8px; }
+
+/* Run summaries stay compact even when a trip spans several days. */
+.trace-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.trace-head select { width: min(100%, 300px); }
+.trace-section { grid-template-columns: minmax(0, 1fr); }
+.trace-section > button { justify-self: center; }
+.trace-list:empty, .trace-section > p:empty { display: none; }
+.trace-entry + .trace-entry { border-top: 1px solid var(--rule); }
+.trace-entry summary {
+  display: grid; align-items: center; cursor: pointer; gap: 10px;
+  grid-template-columns: 12px 155px 1fr 1.4fr 1fr 75px 78px;
+  padding: 14px; font-size: .88rem; overflow-wrap: anywhere;
+}
+.trace-entry summary::-webkit-details-marker { display: none; }
+.trace-entry summary::before { content: "›"; color: var(--route); font: 600 1.25rem var(--sans); }
+.trace-entry[open] summary::before { transform: rotate(90deg); }
+.trace-entry summary:hover, .trace-entry[open] summary { background: var(--paper); }
+.trace-entry .tag { justify-self: start; white-space: normal; }
+.trace-entry .is-ok { color: var(--green); background: var(--green-tint); }
+.trace-entry .is-alert { color: var(--red); background: var(--red-tint); }
+.trace-info, .trace-detail { font-size: .85rem; padding: 12px 18px; overflow-wrap: anywhere; }
+.trace-info { color: var(--muted); }
+.trace-detail { padding-top: 0; max-height: 55vh; overflow: auto; }
+.trace-detail ol { padding: 0; }
+.trace-detail li { display: grid; grid-template-columns: 90px 125px 1fr; gap: 10px; padding: 6px 0; border-top: 1px solid var(--rule); }
+.trace-alert { color: var(--red); }
+@media (max-width: 930px) {
+  .trace-entry summary { grid-template-columns: 12px 1fr 1fr; gap: 6px; }
+  .trace-entry summary span:nth-child(odd) { grid-column: 2; }
+  .trace-detail li { grid-template-columns: 1fr 1fr; gap: 4px; }
+  .trace-detail li > :last-child { grid-column: 1 / -1; }
+}

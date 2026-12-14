@@ -71,6 +71,8 @@ class AgentRun:
     async def event(self, event_type: EventType, **data: Any) -> None:
         if self.plan_key is not None:
             data["agent"] = "planner"
+        if event_type in {"tool_call", "tool_result"}:
+            data["step"] = self.steps
         await self.emit(AgentEvent(type=event_type, data=data))
 
     def count(self, call: ToolCall, plan: str) -> int:

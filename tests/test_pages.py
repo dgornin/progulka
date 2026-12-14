@@ -12,7 +12,16 @@ from app import main
 from app.models import MAX_DAYS
 
 STATIC = main.STATIC
-SCRIPTS = ("landing.js", "auth.js", "trips.js", "nav.js", "api.js", "group.js")
+SCRIPTS = (
+    "landing.js",
+    "auth.js",
+    "trips.js",
+    "nav.js",
+    "api.js",
+    "group.js",
+    "admin.js",
+    "traces.js",
+)
 # "/app/trips/{journey_id}" -> a pattern any one path segment fills
 # FastAPI's included routers are lazy. OpenAPI expands them, while the HTML
 # pages deliberately excluded from OpenAPI are direct Starlette routes.
@@ -35,6 +44,7 @@ def _served(path: str) -> bool:
     ("page", "script"),
     [
         ("landing.html", "landing.js"),
+        ("admin.html", "admin.js"),
         ("auth.html", "auth.js"),
         ("trips.html", "trips.js"),
         ("planner.html", "group.js"),

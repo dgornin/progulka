@@ -1031,6 +1031,12 @@ def test_shared_planning(client, pipeline, existing):
     assert client.get("/api/journeys").json() == []
     assert client.get(group).status_code == client.get(trip).status_code == 404
     assert client.put(group + "/wish", json={"wish": "ещё"}).status_code == 404
+    _login(client, *ADMIN)
+    edit, initial = client.get("/api/admin/traces").json()["items"]
+    assert edit["user_id"] == initial["user_id"] == owner["id"]
+    assert edit["kind"] == "group_replan"
+    assert initial["kind"] == ("plan" if existing else "group_plan")
+    assert edit["journey_id"] == initial["journey_id"] == "j1"
 
 
 def test_invitation_lifecycle(client, monkeypatch):
@@ -1069,3 +1075,160 @@ def test_invitation_lifecycle(client, monkeypatch):
     assert client.delete(group).status_code == 204
     _login(client, guest["email"], PASSWORD)
     assert client.get(group).status_code == 404
+
+
+def test_trace_access_paging_and_costs_survive_deletion(client, pipeline, monkeypatch):
+    from app import traces
+
+    monkeypatch.setattr(traces, "PAGE_SIZE", 1)
+    url = "/api/admin/traces"
+    assert client.get(url).status_code == 401
+    user = _register(client)
+    _journey_data(client.post("/api/plan", json=THREE_DAYS))
+    pipeline.error = PipelineError("private message")
+    assert _events(_feedback(client, feedback="меньше музеев"))[-2]["type"] == "error"
+    assert client.get(url).status_code == client.get(url + "/1").status_code == 403
+    _login(client, *ADMIN)
+    first = client.get(url, params={"user_id": user["id"]}).json()
+    [failed] = first["items"]
+    assert failed["kind"] == "day_feedback" and failed["status"] == "pipeline_error"
+    assert failed["journey_id"] == "j1" and failed["cost_usd"] == 0.002
+    assert "events" not in failed and "private message" not in json.dumps(failed)
+    second = client.get(url, params={"before": first["before"]}).json()
+    [plan] = second["items"]
+    assert plan["kind"] == "plan" and plan["status"] == "finished"
+    assert plan["cost_usd"] == 0.01 and second["before"] is None
+    assert client.get(url, params={"user_id": 9999}).json()["items"] == []
+    assert client.get(url + "/9999").status_code == 404
+    [step] = client.get(f"{url}/{failed['id']}").json()
+    assert step["name"] == "feedback" and step["day"] == 0
+    assert client.get("/api/admin/stats").json()["llm_cost_total"] == 0.012
+    _login(client, user["email"], PASSWORD)
+    assert client.delete("/api/journeys/j1").status_code == 204
+    _login(client, *ADMIN)
+    assert client.get(url).json()["items"][0]["journey_id"] is None
+    stats = client.get("/api/admin/stats").json()
+    assert stats["llm_cost_today"] == stats["llm_cost_total"] == 0.012
+    users = client.get("/api/admin/users").json()
+    assert next(u for u in users if u["id"] == user["id"])["cost_usd"] == 0.012
+
+
+def test_trace_fields_are_allowlisted(client, pipeline, monkeypatch):
+    private = "PRIVATE_REQUEST"
+    original = pipeline.plan_journey
+
+    async def plan(req, llm, emit, **kwargs):
+        llm.usage.calls = 2
+        llm.usage.prompt_tokens = 123
+        for kind in ("thought", "memory", "warning", "candidate", "tool_call", "tool_result"):
+            await emit(
+                AgentEvent(
+                    type=kind,
+                    data={
+                        "name": "search_osm" if kind == "tool_call" else private,
+                        "id": private,
+                        "args": private,
+                        "summary": private,
+                        "text": private,
+                        "facts": [private],
+                        "step": 2,
+                        "day": 1,
+                        "error": private,
+                    },
+                )
+            )
+        await emit(
+            AgentEvent(
+                type="stage",
+                data={
+                    "name": "synthesize",
+                    "status": "done",
+                    "label": private,
+                    "detail": {"stop_reason": "max_steps", "steps": 4, "summary": private},
+                },
+            )
+        )
+        return await original(req, llm, emit, **kwargs)
+
+    monkeypatch.setattr(main, "plan_journey", plan)
+    _register(client)
+    _journey_data(client.post("/api/plan", json={"request": private}))
+    _login(client, *ADMIN)
+    [run] = client.get("/api/admin/traces").json()["items"]
+    assert run["usage"]["llm_calls"] == 2 and run["usage"]["prompt_tokens"] == 123
+    events = client.get(f"/api/admin/traces/{run['id']}").json()
+    assert private not in json.dumps([run, events])
+    warning, call, result, stage, brief = events
+    assert warning["type"] == "warning"
+    assert call["name"] == "search_osm" and call["step"] == 2 and call["day"] == 1
+    assert result["name"] == "unknown" and result["error"] is True
+    assert stage["reason"] == "max_steps" and stage["steps"] == 4 and stage["fallback"]
+    assert brief["name"] == "brief"
+    assert [e["ms"] for e in events] == sorted(e["ms"] for e in events)
+
+
+def test_trace_survives_restart_with_voice_and_interview(tmp_path, monkeypatch, pipeline, speech):
+    monkeypatch.setattr(main, "settings", _settings(tmp_path))
+    monkeypatch.setattr(main, "limits", Limits(0, 0, 0))
+    _fresh_throttles(monkeypatch)
+    with TestClient(main.app) as c:
+        _register(c)
+        assert c.post("/api/transcribe", json={"audio": _wav()}).status_code == 200
+        question = c.post("/api/clarify", json={"city": "Москва"}).json()
+        assert "handle" in question
+    monkeypatch.setattr(main, "limits", Limits(0, 0.001, 0))
+    with TestClient(main.app) as c:
+        assert main.limits.out_of_budget()
+        _login(c, *ADMIN)
+        items = c.get("/api/admin/traces").json()["items"]
+        assert [(r["kind"], r["status"]) for r in items] == [
+            ("clarify", "question"),
+            ("voice", "finished"),
+        ]
+        assert question["handle"] not in json.dumps(items)
+        assert c.get("/api/admin/stats").json()["llm_cost_today"] == 0.001
+
+
+def test_failed_trace_write_does_not_break_plan(client, monkeypatch):
+    def offline():
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(
+        main.app.state.store.traces, "db", type("DB", (), {"begin": staticmethod(offline)})
+    )
+    _register(client)
+    assert _journey_data(client.post("/api/plan", json=THREE_DAYS))["journey_id"] == "j1"
+    assert main.limits.running == 0
+
+
+async def test_disconnect_saves_partial_trace_and_releases_slot(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.llm import LLM
+
+    user = await store.create_user("test@example.com", "unused", "Тест")
+    llm = LLM(client=None, model="offline")
+    state = SimpleNamespace(store=store, llm=llm)
+    request = SimpleNamespace(app=SimpleNamespace(state=state), client=None)
+    monkeypatch.setattr(main, "limits", Limits(0, 0.01, 1))
+    saved = asyncio.Event()
+    persist = store.traces.save
+
+    async def save(trace):
+        await persist(trace)
+        saved.set()
+
+    async def pending(llm, emit, trace):
+        llm.usage.cost_usd = 0.01
+        await emit(AgentEvent(type="stage", data={"name": "research", "status": "start"}))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(store.traces, "save", save)
+    response = main._stream(pending, request, user, "plan", lock=None)
+    await anext(response.body_iterator)
+    await response.body_iterator.aclose()
+    await asyncio.wait_for(saved.wait(), 2)
+    [item] = (await store.traces.page(user.id, None))["items"]
+    assert item["status"] == "cancelled" and item["cost_usd"] == 0.01
+    assert (await store.traces.events(item["id"]))[0]["name"] == "research"
+    assert main.limits.running == 0 and main.limits.out_of_budget()

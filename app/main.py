@@ -90,6 +90,7 @@ from app.store import (
     journey_view,
     today_start,
 )
+from app.traces import Trace
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("progulka")
@@ -438,11 +439,20 @@ async def transcribe_speech(
     if counted:
         transcriptions.add(client)
     llm: LLM = request.app.state.speech.for_run()
+    trace = Trace(user.id, "voice", llm, model=settings.stt_model)
     try:
         text, cost_usd = await transcribe(llm, body.audio)
+        llm.usage.cost_usd = cost_usd
+        trace.status = "finished"
     except PipelineError as e:
+        trace.status = "pipeline_error"
         raise HTTPException(status_code=502, detail=str(e)) from e
-    limits.spend(cost_usd)
+    except Exception:
+        trace.status = "error"
+        raise
+    finally:
+        limits.spend(llm.usage.cost_usd)
+        await request.app.state.store.traces.save(trace)
     return {"text": text}
 
 
@@ -495,6 +505,21 @@ async def admin_journeys(_admin: AdminDep, store: StoreDep) -> list[AdminJourney
     return await store.admin_journeys()
 
 
+@app.get("/api/admin/traces")
+async def admin_traces(
+    _admin: AdminDep, store: StoreDep, user_id: int | None = None, before: int | None = None
+) -> dict:
+    return await store.traces.page(user_id, before)
+
+
+@app.get("/api/admin/traces/{trace_id}")
+async def admin_trace(trace_id: int, _admin: AdminDep, store: StoreDep) -> list[dict]:
+    events = await store.traces.events(trace_id)
+    if events is None:
+        raise HTTPException(404, "Запуск не найден")
+    return events
+
+
 class InterviewRequest(PlanRequest, extra="forbid"):
     """A malformed answer must never be treated as a fresh interview."""
 
@@ -522,17 +547,26 @@ async def clarify(
         interview_calls.add(client)
     llm = request.app.state.llm.for_run()
     interviews = request.app.state.interviews
+    trace = Trace(user.id, "clarify", llm)
     try:
         if isinstance(req, Answer):
-            return await interviews.answer(user.id, llm, req.handle, req.answer)
-        profile = await store.get_profile(user.id)
-        data = req.model_dump(mode="json", exclude={"clarifications"}, exclude_none=True)
-        data["profile"] = profile.model_dump(exclude={"diet", "about"}, exclude_none=True)
-        return await interviews.start(user.id, llm, data)
+            result = await interviews.answer(user.id, llm, req.handle, req.answer)
+        else:
+            profile = await store.get_profile(user.id)
+            data = req.model_dump(mode="json", exclude={"clarifications"}, exclude_none=True)
+            data["profile"] = profile.model_dump(exclude={"diet", "about"}, exclude_none=True)
+            result = await interviews.start(user.id, llm, data)
+        trace.status = "question" if "handle" in result else "finished"
+        return result
     except InterviewExpired as e:
+        trace.status = "expired"
         raise HTTPException(404, str(e)) from e
+    except Exception:
+        trace.status = "error"
+        raise
     finally:
         limits.spend(llm.usage.cost_usd)
+        await store.traces.save(trace)
 
 
 # --- agent runs ---
@@ -545,7 +579,7 @@ class Outcome:
     learned: list[str]  # facts that were new to the traveller's memory
 
 
-Job = Callable[[LLM, Emit], Awaitable[Outcome]]
+Job = Callable[[LLM, Emit, Trace], Awaitable[Outcome]]
 
 
 class PlanningForm(PlanRequest):
@@ -568,7 +602,7 @@ async def plan(
     if not has_place(req, profile):
         raise HTTPException(status_code=422, detail=EMPTY_REQUEST)
 
-    async def job(llm: LLM, emit: Emit) -> Outcome:
+    async def job(llm: LLM, emit: Emit, trace: Trace) -> Outcome:
         today = settings.today or datetime.now(MOSCOW).date()
         journey = await plan_journey(req, llm, emit, today=today, profile=profile, memory=facts)
         entry = HistoryEntry(
@@ -585,6 +619,8 @@ async def plan(
             )
         except LookupError as e:
             raise PipelineError(str(e)) from e
+        trace.journey_id = journey.id
+        trace.accounted = True
         # A fact points at the day it was learned on; the request of a journey speaks
         # for all its days, so its facts point at the first.
         learned = await _remember(store, user, journey.learned, journey.days[0].id)
@@ -595,7 +631,7 @@ async def plan(
             raise HTTPException(409, "Группа уже строит маршрут")
         busy_journeys.add(draft_lock)
     try:
-        return _stream(job, request, user, journey_id=draft_lock)
+        return _stream(job, request, user, "group_plan" if draft_lock else "plan", lock=draft_lock)
     except BaseException:
         if draft_lock:
             busy_journeys.discard(draft_lock)
@@ -693,7 +729,7 @@ async def _feedback_response(
         profile, facts = (None, None) if group_edit else await _traveller(store, user)
         text = _feedback_text(req, stops) if isinstance(req, FeedbackRequest) else req.feedback
 
-        async def job(llm: LLM, emit: Emit) -> Outcome:
+        async def job(llm: LLM, emit: Emit, trace: Trace) -> Outcome:
             changed = []
             if index is None:
                 updated, reply, changed = await apply_journey_feedback(
@@ -712,6 +748,7 @@ async def _feedback_response(
                 cost_usd=llm.usage.cost_usd,
             )
             await store.update_journey(user.id, updated, entry)
+            trace.accounted = True
             learned = (
                 []
                 if group_edit
@@ -721,7 +758,8 @@ async def _feedback_response(
             )
             return Outcome(updated, reply, learned)
 
-        return _stream(job, request, user, journey_id=journey_id)
+        kind = "group_replan" if group_edit else "feedback" if index is None else "day_feedback"
+        return _stream(job, request, user, kind, lock=journey_id, journey_id=journey_id)
     except BaseException:
         busy_journeys.discard(journey_id)
         raise
@@ -785,22 +823,30 @@ def _client(request: Request) -> str:
 
 
 def _stream(
-    job: Job, request: Request, user: UserOut, journey_id: str | None = None
+    job: Job,
+    request: Request,
+    user: UserOut,
+    kind: str,
+    *,
+    lock: str | None,
+    journey_id: str | None = None,
 ) -> StreamingResponse:
-    """Start the run in the background and stream its events; it frees `journey_id` at the end."""
+    """Start the run in the background and stream its events; it frees `lock` at the end."""
     refusal = limits.admit(_client(request), exempt=user.is_admin)
     if refusal:
         raise HTTPException(status_code=429, detail=refusal)
     llm: LLM = request.app.state.llm.for_run()
+    trace = Trace(user.id, kind, llm, journey_id)
     queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
 
     async def emit(event: AgentEvent) -> None:
+        trace.record(event)
         await queue.put(event)
 
     async def run() -> None:
         started = time.monotonic()
         try:
-            outcome = await job(llm, emit)
+            outcome = await job(llm, emit, trace)
             data: dict[str, Any] = {
                 "journey_id": outcome.journey.id,
                 "journey": journey_view(outcome.journey).model_dump(mode="json"),
@@ -808,18 +854,25 @@ def _stream(
                 "reply": outcome.reply,
                 "learned": outcome.learned,
             }
+            trace.status = "finished"
             await emit(AgentEvent(type="journey", data=data))
         except PipelineError as e:
+            trace.status = "pipeline_error"
             await emit(AgentEvent(type="error", data={"message": str(e)}))
         except LLMError as e:
+            trace.status = "llm_error"
             await emit(AgentEvent(type="error", data={"message": f"Ошибка LLM-провайдера: {e}"}))
         except Exception:
+            trace.status = "error"
             log.exception("pipeline failed")
             await emit(AgentEvent(type="error", data={"message": "Внутренняя ошибка, см. логи"}))
         finally:
-            if journey_id:
-                busy_journeys.discard(journey_id)
             limits.release(llm.usage.cost_usd)
+            try:
+                await asyncio.shield(request.app.state.store.traces.save(trace))
+            finally:
+                if lock:
+                    busy_journeys.discard(lock)
             elapsed = round(time.monotonic() - started, 1)
             await emit(
                 AgentEvent(type="done", data={"usage": llm.usage.as_dict(), "elapsed_s": elapsed})

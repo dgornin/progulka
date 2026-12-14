@@ -128,6 +128,26 @@ class Journey(Base):
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
 
 
+class AgentTrace(Base):
+    __tablename__ = "agent_traces"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    journey_id: Mapped[str | None] = mapped_column(
+        ForeignKey("journeys.id", ondelete="SET NULL"), index=True
+    )
+    accounted: Mapped[bool]  # the journey history already includes this cost
+    kind: Mapped[str]
+    status: Mapped[str]
+    finished_at: Mapped[datetime] = mapped_column(index=True)
+    elapsed_ms: Mapped[int]
+    model: Mapped[str]
+    cost_usd: Mapped[float]
+    usage: Mapped[dict[str, Any]]
+    events: Mapped[list[Any]]
+    omitted: Mapped[int]
+
+
 class PlanningGroup(Base):
     """A draft is attached to one journey when the organizer saves a successful plan."""
 
