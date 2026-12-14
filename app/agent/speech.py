@@ -4,9 +4,9 @@ Why on the server: the browser's Web Speech API works only in Chrome and Safari 
 sends the audio to Google or Apple anyway); Yandex Browser and Firefox have no working
 recognizer. So the browser only records and converts the message to 16 kHz mono WAV,
 which every audio model accepts and which keeps a minute under 2 MB, and the server
-sends it to an audio-capable model (STT_MODEL) through the same OpenAI-compatible
-client: one more model, not one more provider or key, and its cost is counted with
-the traveller's other LLM calls.
+sends it to an audio-capable model (STT_MODEL). A DeepSeek deployment uses a
+separate OpenRouter client for speech so neither provider gets the other's key.
+The daily limit counts both clients' costs.
 
 The transcript only fills the text box: the traveller reads and edits it before
 sending, so a misheard word costs a correction, not a wrong trip.

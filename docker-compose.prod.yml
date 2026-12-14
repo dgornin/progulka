@@ -6,6 +6,7 @@ services:
     env_file:
       - .env
     environment:
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       COOKIE_SECURE: "1"  # the site is HTTPS-only: the session cookie never goes over HTTP
     # Behind Caddy: take the visitor's address from X-Forwarded-For for the rate limit.
     # Only Caddy can reach this port (it is not published), so trusting it is safe.

@@ -1,4 +1,4 @@
-"""Async LangChain chat model for OpenRouter's OpenAI-compatible endpoint.
+"""Async LangChain chat model for OpenAI-compatible endpoints.
 
 Keep the provider transport here: the demo replays exact requests and raw responses,
 including tool argument strings. OpenRouter reports the price in usage.cost and may
@@ -15,7 +15,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 from langchain.chat_models import BaseChatModel
 from langchain.messages import AIMessage, HumanMessage, SystemMessage
@@ -28,7 +29,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 from pydantic import BaseModel, Field, ValidationError
 
-from app.config import Settings
+from app.config import DEEPSEEK_MODEL, Settings
 
 log = logging.getLogger(__name__)
 
@@ -130,6 +131,7 @@ class LLM(BaseChatModel):
     model: str
     temperature: float = 0.2
     reasoning: str = "off"
+    provider: Literal["openrouter", "deepseek", "compatible"] = "openrouter"
     cache_dir: Path | None = None
     replay: bool = False
     usage: Usage = Field(default_factory=Usage)
@@ -137,10 +139,10 @@ class LLM(BaseChatModel):
 
     @property
     def _llm_type(self) -> str:
-        return "progulka-openrouter"
+        return f"progulka-{self.provider}"
 
     def _generate(self, *args: Any, **kwargs: Any) -> ChatResult:
-        raise NotImplementedError("Use ainvoke with the asynchronous OpenRouter client")
+        raise NotImplementedError("Use ainvoke with the asynchronous chat client")
 
     def bind_tools(
         self, tools: Sequence[Any], *, tool_choice: str | None = "auto", **kwargs: Any
@@ -154,7 +156,16 @@ class LLM(BaseChatModel):
     @classmethod
     def from_settings(cls, settings: Settings) -> "LLM":
         if not settings.api_key or not settings.model_name:
-            raise RuntimeError("API_KEY and MODEL_NAME must be set (see .env.example)")
+            raise RuntimeError("Set DEEPSEEK_API_KEY or API_KEY and MODEL_NAME (see .env.example)")
+        # Do not let a recording for the same model id on a different provider
+        # mask an incompatible endpoint. Preserve existing OpenRouter demo paths.
+        host = urlsplit(settings.base_url).hostname
+        provider = {"openrouter.ai": "openrouter", "api.deepseek.com": "deepseek"}.get(
+            host, "compatible"
+        )
+        cache_dir = settings.cache_dir / "llm"
+        if provider != "openrouter":
+            cache_dir /= hashlib.sha256(settings.base_url.rstrip("/").encode()).hexdigest()
         client = AsyncOpenAI(
             base_url=settings.base_url,
             api_key=settings.api_key,
@@ -166,7 +177,8 @@ class LLM(BaseChatModel):
             model=settings.model_name,
             temperature=settings.temperature,
             reasoning=settings.reasoning,
-            cache_dir=settings.cache_dir / "llm",
+            provider=provider,
+            cache_dir=cache_dir,
             replay=settings.llm_replay,
         )
 
@@ -203,9 +215,15 @@ class LLM(BaseChatModel):
             request["stop"] = stop
         if response_format:
             request["response_format"] = response_format
-        # OpenRouter extensions travel in extra_body: reasoning on/off and cost accounting.
-        effort = {"enabled": False} if self.reasoning == "off" else {"effort": self.reasoning}
-        extra_body = {"reasoning": effort, "usage": {"include": True}}
+        # Other Chat Completions endpoints can reject these OpenRouter extensions.
+        extra_body = {}
+        if self.provider == "deepseek":
+            # Flash thinks by default. Keep the existing short step budgets and
+            # tool history contract by explicitly choosing non-thinking mode.
+            extra_body = {"thinking": {"type": "disabled"}}
+        elif self.provider == "openrouter":
+            effort = {"enabled": False} if self.reasoning == "off" else {"effort": self.reasoning}
+            extra_body = {"reasoning": effort, "usage": {"include": True}}
 
         replay = self.replay and replay_allowed
         raw = self._cache_get(request) if replay else None
@@ -236,20 +254,23 @@ class LLM(BaseChatModel):
         json_schema = _require_all(schema.model_json_schema())
         # Pass user/source text and the schema as literal messages: JSON braces
         # and template-like names in a place description must never be expanded.
-        prompt = ChatPromptTemplate.from_messages(
-            [
-                MessagesPlaceholder("request"),
-                SystemMessage(
-                    content="Reply with a single JSON object that matches this JSON Schema. "
-                    "No prose, no markdown fences.\n" + json.dumps(json_schema, ensure_ascii=False)
-                ),
-                MessagesPlaceholder("corrections"),
-            ]
+        instruction = SystemMessage(
+            content="Reply with a single JSON object that matches this JSON Schema. "
+            "No prose, no markdown fences.\n" + json.dumps(json_schema, ensure_ascii=False)
         )
-        response_format = {
-            "type": "json_schema",
-            "json_schema": {"name": schema.__name__, "schema": json_schema, "strict": False},
-        }
+        request = MessagesPlaceholder("request")
+        if self.provider == "deepseek":
+            # DeepSeek JSON mode accepts json_object, not a response schema.
+            # Keep the schema in the system prompt and validate every reply below.
+            parts = [instruction, request]
+            response_format = {"type": "json_object"}
+        else:
+            parts = [request, instruction]
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {"name": schema.__name__, "schema": json_schema, "strict": False},
+            }
+        prompt = ChatPromptTemplate.from_messages([*parts, MessagesPlaceholder("corrections")])
         chain = (
             prompt
             | self.bind(
@@ -321,7 +342,16 @@ class LLM(BaseChatModel):
         self.usage.calls += 1
         self.usage.prompt_tokens += usage.get("prompt_tokens") or 0
         self.usage.completion_tokens += usage.get("completion_tokens") or 0
-        self.usage.cost_usd += float(usage.get("cost") or 0.0)
+        cost = usage.get("cost")
+        if cost is None and self.provider == "deepseek" and self.model == DEEPSEEK_MODEL:
+            # DeepSeek reports tokens, not dollars. Budget at peak rates even on
+            # holidays and off-peak hours so the daily guard stays conservative.
+            # https://api-docs.deepseek.com/quick_start/pricing/
+            prompt = usage.get("prompt_tokens") or 0
+            cached = min(usage.get("prompt_cache_hit_tokens") or 0, prompt)
+            output = usage.get("completion_tokens") or 0
+            cost = (0.006 * cached + 0.30 * (prompt - cached) + 1.20 * output) / 1_000_000
+        self.usage.cost_usd += float(cost or 0.0)
 
     def _cache_key(self, request: dict[str, Any]) -> str:
         blob = json.dumps(request, sort_keys=True, ensure_ascii=False, default=str)

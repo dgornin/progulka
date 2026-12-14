@@ -63,10 +63,26 @@ LLM-агент, который планирует **путешествие в н
 
 ## Какая LLM и зачем
 
-Провайдер — [OpenRouter](https://openrouter.ai) через OpenAI-совместимый API; модель
-задаётся в `.env` (`MODEL_NAME`), код от провайдера не зависит.
+Основная модель — **DeepSeek-V4.1-Flash-1017** через
+[DeepSeek Platform](https://api-docs.deepseek.com/). Платформа принимает имя
+`deepseek-flash`. Это обновляемый псевдоним. Версия за ним может измениться.
+При заданном `DEEPSEEK_API_KEY` приложение выбирает эту модель и адрес
+`https://api.deepseek.com` вместе. Старые `BASE_URL` и `MODEL_NAME` их не переопределяют.
 
-По умолчанию — **`anthropic/claude-haiku-5.5`**. Модель работает в девяти местах:
+Агенты используют вызовы инструментов. Структурированные ответы запрашиваются
+в [режиме JSON](https://api-docs.deepseek.com/guides/json_mode/) с описанием схемы
+в системном сообщении и проверкой через Pydantic. Для текущих лимитов времени
+и токенов на DeepSeek отключён [режим размышлений](https://api-docs.deepseek.com/guides/thinking_mode/).
+Если API не вернул `usage.cost`, приложение оценивает расходы по числу входных,
+кэшированных и выходных токенов по [пиковым тарифам Flash](https://api-docs.deepseek.com/quick_start/pricing/).
+В непиковое время эта оценка для дневного лимита может превышать реальный счёт.
+
+Без `DEEPSEEK_API_KEY` прежняя конфигурация `API_KEY`, `BASE_URL` и `MODEL_NAME`
+продолжает работать. Кэш OpenRouter сохранён, у DeepSeek отдельный каталог.
+Режим сравнения `--harness` в `eval/` использует веб-поиск OpenRouter и требует
+запуска со старой конфигурацией.
+
+Модель работает в девяти местах:
 
 1. `app/agent/brief.py` — разбор запроса в `TripBrief` (structured output по JSON Schema),
    включая диапазон дат («5 дней», «с 24 по 28 октября»); если нет текста и ответов, а город и даты
@@ -84,14 +100,18 @@ LLM-агент, который планирует **путешествие в н
    существующих остановок между ними.
 9. `app/agent/clarify.py` — перед поиском мест решает, нужно ли уточнить пожелания.
 
-Голосовой ввод распознаёт отдельная аудио-модель — **`qwen/qwen3.8-omni-flash`**
+Голосовой ввод при работе с DeepSeek доступен с отдельным ключом OpenRouter
+в `API_KEY` и стандартным `BASE_URL=https://openrouter.ai/api/v1`. Без него кнопки
+микрофона скрыты. Запись обрабатывает отдельная аудио-модель — **`qwen/qwen3.8-omni-flash`**
 (`STT_MODEL`, `app/agent/speech.py`): из трёх аудио-моделей OpenRouter только она
 распознала тестовую русскую фразу целиком; ~5 с и ~$0.0001 на фразу. Звук пишется в
 браузере и отправляется на сервер, поэтому ввод работает в любом браузере, а не только
 там, где есть Web Speech API.
 
-Почему эта модель — мы сравнили четыре модели на одном пайплайне и одних запросах
-(`eval/results/`):
+### Предыдущие замеры на OpenRouter
+
+Для сравнения четырёх моделей использовались один пайплайн и одинаковые запросы.
+Результаты в `eval/results/` получены до перехода на прямой API DeepSeek.
 
 | Модель | Вызовов LLM | Время, с | Цена маршрута, $ | Остановок | Закрыто / невозможных переходов |
 |---|---|---|---|---|---|
@@ -214,7 +234,7 @@ flowchart LR
 
 | Часть | Где | Как |
 |---|---|---|
-| Модель | `app/llm.py` | Асинхронная модель LangChain (`BaseChatModel`) для OpenRouter. Цепочка `ChatPromptTemplate → модель → StrOutputParser` получает ответ по JSON Schema. Pydantic проверяет результат. Если проверка не прошла, модель получает текст ошибки и до двух попыток исправления. Адаптер учитывает токены и стоимость, повторяет запросы при временных сбоях и поддерживает `LLM_REPLAY` |
+| Модель | `app/llm.py` | Асинхронная модель LangChain (`BaseChatModel`) для DeepSeek и OpenRouter. Цепочка `ChatPromptTemplate → модель → StrOutputParser` получает ответ по JSON Schema. Pydantic проверяет результат. Если проверка не прошла, модель получает текст ошибки и до двух попыток исправления. Адаптер учитывает токены и стоимость, повторяет запросы при временных сбоях и поддерживает `LLM_REPLAY` |
 | Инструменты | `app/agent/tools.py` | 7 инструментов с JSON-схемами (их видно на `GET /api/tools`): `search_osm`, `search_wikipedia`, `get_wikivoyage_listings`, `get_place_details`, `shortlist_place`, `remove_place`, `finish_research`. Категории OSM — enum: модель не пишет Overpass QL. В выдаче поиска известные места (`pop` ≥ 0.5) в пределах 2 км идут первыми, дальше — по расстоянию |
 | Инструменты планировщика поездки | `app/agent/planner.py` | 3 инструмента: `assign_day` — места дня, только `id` из пула находок; место, которое уже у другого дня, не принимается (в ответе — какой день его держит); `check_day` — оптимизатор → OSRM → валидатор на местах дня без фиксации: остановки со временем, что выпало и почему, нарушения, подходящие свободные места рядом; `finish_plan` — принимается, когда каждый день проверен после последнего изменения и проверка не нашла, что исправлять |
 | Цикл | `app/agent/graph.py` | Общий граф LangGraph. Узел `model` вызывает модель с доступными инструментами. Узел `tools` выполняет запросы через `StructuredTool` и возвращает в историю по одному `ToolMessage` на каждый вызов. Граф завершает работу или передаёт обновлённую историю модели |
@@ -282,10 +302,10 @@ flowchart LR
 
 ## Запуск в Docker
 
-Нужны Docker и ключ [OpenRouter](https://openrouter.ai/keys).
+Нужны Docker и ключ [DeepSeek Platform](https://platform.deepseek.com/api_keys).
 
 ```bash
-cp .env.example .env    # затем впишите свой ключ в API_KEY
+cp .env.example .env    # для локального запуска задайте DEEPSEEK_API_KEY
 docker compose up --build
 ```
 
@@ -297,10 +317,11 @@ docker compose up --build
 
 | Переменная | Значение |
 |---|---|
-| `API_KEY` | ключ OpenRouter |
-| `BASE_URL` | `https://openrouter.ai/api/v1` (подойдёт любой OpenAI-совместимый endpoint) |
-| `MODEL_NAME` | модель; в `.env.example` — `anthropic/claude-haiku-5.5` |
-| `LLM_TEMPERATURE`, `LLM_REASONING` | параметры генерации (по умолчанию 0.2 и `off`) |
+| `DEEPSEEK_API_KEY` | ключ DeepSeek Platform для всех текстовых задач. В production приходит из GitHub Actions |
+| `API_KEY` | ключ OpenRouter для голоса и прежнего режима без DeepSeek |
+| `BASE_URL` | адрес прежнего провайдера, по умолчанию `https://openrouter.ai/api/v1` |
+| `MODEL_NAME` | модель прежнего провайдера, используется только без `DEEPSEEK_API_KEY` |
+| `LLM_TEMPERATURE`, `LLM_REASONING` | температура (0.2) и режим размышлений OpenRouter (`off`) |
 | `AGENT_MAX_STEPS` | лимит шагов агента дня (14) |
 | `TRIP_PLANNER_AGENT` | `1` (по умолчанию) — в поездке от двух дней найденное раздаёт по дням агент-планировщик; `0` — дни собирает код (абляция eval; то же происходит, когда планировщик не закончил) |
 | `OVERPASS_URLS` | публичные серверы Overpass через запятую, в порядке попыток |
@@ -319,15 +340,43 @@ docker compose up --build
 
 ## Деплой на сервер
 
-На сервере нужны Docker и открытые порты 80 и 443.
+### Ручной запуск из GitHub Actions
 
-```bash
-git clone https://github.com/dgornin/progulka && cd progulka
-cp .env.example .env    # ключ API, и обязательно лимиты: RATE_LIMIT_PER_HOUR, DAILY_BUDGET_USD, MAX_CONCURRENT_RUNS
-docker compose -f docker-compose.prod.yml up -d --build
-```
+1. На сервере нужны Git, Bash, Docker с Compose v2 и доступ к репозиторию.
+   Для первой установки клонируйте репозиторий, перейдите на `main` и скопируйте
+   `.env.example` в `.env`. В существующем клоне сохраните текущую конфигурацию,
+   `./data` и `./.cache`. Укажите домен, аккаунты и лимиты. Оставьте
+   `DEEPSEEK_API_KEY` пустым. Для голосового ввода можно сохранить прежний `API_KEY`.
+2. В [Settings → Environments](https://github.com/dgornin/progulka/settings/environments)
+   создайте окружение `production` и разрешите деплой только из ветки `main`.
+   [Правила окружения](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+   ограничивают доступ к секретам. Добавьте следующие значения.
 
-Обновление: `git pull && docker compose -f docker-compose.prod.yml up -d --build`.
+| Тип | Имя | Значение |
+|---|---|---|
+| Secret | `DEEPSEEK_API_KEY` | Ключ DeepSeek Platform одной строкой |
+| Secret | `DEPLOY_SSH_KEY` | Отдельный приватный SSH-ключ для деплоя. Соответствующий публичный ключ должен быть разрешён на сервере |
+| Secret | `DEPLOY_KNOWN_HOSTS` | Проверенная запись known_hosts для сервера. Для нестандартного порта задайте хост в виде `[host]:port` |
+| Variable | `DEPLOY_HOST` | DNS-имя или IP сервера |
+| Variable | `DEPLOY_USER` | Пользователь SSH с доступом к клону и Docker |
+| Variable | `DEPLOY_PATH` | Абсолютный путь к корню клона на сервере |
+| Variable | `DEPLOY_PORT` | Необязательно, SSH-порт, по умолчанию 22 |
+
+После слияния в `main` откройте **Actions → Deploy DeepSeek → Run workflow** и выберите
+`main`. [Ручной запуск](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+не выполняется на push или PR. Проверки CI используют фиктивный ключ.
+
+Workflow проверяет SSH-ключ хоста, ветку, отсутствие правок отслеживаемых
+файлов и совпадение выбранного коммита с актуальным `origin/main`. Затем обновляет
+клон через fast-forward, собирает образ и передаёт ключ через SSH в окружение
+контейнера при запуске. Секрет не записывается в серверный `.env` или образ.
+Администратор Docker может прочитать окружение контейнера. После смены ключа
+запустите workflow снова. Повторное создание контейнера вручную без секрета
+может вернуть старый режим или остановить запуск.
+
+После старта `deploy/activate.sh` проверяет `/api/health` и имя модели. Проверка
+не расходует токены и не подтверждает действительность ключа. При ошибке workflow
+завершается без автоматического отката.
 
 `docker-compose.prod.yml` публикует наружу только [Caddy](https://caddyserver.com) (`deploy/Caddyfile`):
 он сам получает HTTPS-сертификат для `SITE_ADDRESS` и проксирует запросы в приложение,
@@ -383,7 +432,7 @@ Docker-образ с проверкой `/api/health`.
 - `POST /api/transcribe` `{audio: base64 WAV 16 кГц моно, до 60 с}` → `{text}` — голосовой ввод.
 - `GET /api/admin/stats|users|trips` — для администратора.
 - `GET /api/tools` — JSON-схемы инструментов ровно в том виде, в каком их получает модель;
-  `GET /api/config` (демо-аккаунт для страницы входа), `GET /api/health`.
+  `GET /api/config` (демо-аккаунт для страницы входа), `GET /api/health` (статус, модель и доступность голосового ввода).
 
 ## Оценка: агент против той же модели с одним промптом
 

@@ -1275,6 +1275,8 @@ async def main() -> None:
             parser.error(f"unknown query ids: {', '.join(sorted(unknown))}")
         queries = [q for q in queries if q["id"] in wanted]
     base = LLM.from_settings(settings)
+    if args.harness and base.provider != "openrouter":
+        parser.error("--harness uses OpenRouter's web search and requires the OpenRouter provider")
     if args.model:
         base.model = args.model
     slug = base.model.replace("/", "__").replace(":", "_")
