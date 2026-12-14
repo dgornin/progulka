@@ -11,12 +11,8 @@ A journey (1..7 days in one city) is a row in `journeys`; each of its days is a 
 rejected places, the day's brief) next to its route: that is what lets one day be
 continued with feedback after a server restart, without searching again.
 
-The schema is created with create_all. The one change since the first deploy (a trip,
-once a whole walk, became a day of a journey) is migrated at startup by
-`_journeys_from_trips` rather than with Alembic: one SQLite file and one change need a
-few ALTERs and a copy, not a migration framework with its own history table, scripts
-and upgrade step. The next schema change is the moment to add Alembic, with this
-schema as its baseline.
+Schema creation also upgrades old one-day trips and assigns independent IDs to
+pre-grouping traces. Past interviews cannot be reliably matched by timestamp.
 """
 
 from datetime import UTC, date, datetime
@@ -141,6 +137,9 @@ class Journey(Base):
 class AgentTrace(Base):
     __tablename__ = "agent_traces"
 
+    # One row per billable request. Several requests can belong to one interaction.
+    trace_id: Mapped[str] = mapped_column(String(32), index=True)
+
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     journey_id: Mapped[str | None] = mapped_column(
@@ -225,6 +224,19 @@ async def create_schema(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_journeys_from_trips)
+        await conn.run_sync(_group_traces)
+
+
+def _group_traces(conn: Connection) -> None:
+    table = AgentTrace.__table__
+    if "trace_id" not in {c["name"] for c in inspect(conn).get_columns(table.name)}:
+        conn.exec_driver_sql("ALTER TABLE agent_traces ADD COLUMN trace_id VARCHAR(32)")
+    # A previous SQLite upgrade may have stopped immediately after the ALTER.
+    for index in table.indexes:
+        index.create(conn, checkfirst=True)
+    conn.exec_driver_sql(
+        "UPDATE agent_traces SET trace_id = 'legacy-' || id WHERE trace_id IS NULL"
+    )
 
 
 # What a trip row held while a trip was a whole walk; all of it now belongs to its journey.

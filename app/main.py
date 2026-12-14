@@ -512,9 +512,9 @@ async def admin_traces(
     return await store.traces.page(user_id, before)
 
 
-@app.get("/api/admin/traces/{trace_id}")
-async def admin_trace(trace_id: int, _admin: AdminDep, store: StoreDep) -> list[dict]:
-    events = await store.traces.events(trace_id)
+@app.get("/api/admin/traces/{span_id}")
+async def admin_trace(span_id: int, _admin: AdminDep, store: StoreDep) -> list[dict]:
+    events = await store.traces.events(span_id)
     if events is None:
         raise HTTPException(404, "Запуск не найден")
     return events
@@ -556,6 +556,7 @@ async def clarify(
             data = req.model_dump(mode="json", exclude={"clarifications"}, exclude_none=True)
             data["profile"] = profile.model_dump(exclude={"diet", "about"}, exclude_none=True)
             result = await interviews.start(user.id, llm, data)
+        trace.trace_id = result["trace_id"]
         trace.status = "question" if "handle" in result else "finished"
         return result
     except InterviewExpired as e:
@@ -583,6 +584,7 @@ Job = Callable[[LLM, Emit, Trace], Awaitable[Outcome]]
 
 
 class PlanningForm(PlanRequest):
+    trace_id: str | None = Field(None, pattern=r"^[a-f0-9]{32}$", exclude=True)
     group_id: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
 
 
@@ -631,7 +633,14 @@ async def plan(
             raise HTTPException(409, "Группа уже строит маршрут")
         busy_journeys.add(draft_lock)
     try:
-        return _stream(job, request, user, "group_plan" if draft_lock else "plan", lock=draft_lock)
+        return _stream(
+            job,
+            request,
+            user,
+            "group_plan" if draft_lock else "plan",
+            lock=draft_lock,
+            interview_id=req.trace_id,
+        )
     except BaseException:
         if draft_lock:
             busy_journeys.discard(draft_lock)
@@ -830,13 +839,14 @@ def _stream(
     *,
     lock: str | None,
     journey_id: str | None = None,
+    interview_id: str | None = None,
 ) -> StreamingResponse:
     """Start the run in the background and stream its events; it frees `lock` at the end."""
     refusal = limits.admit(_client(request), exempt=user.is_admin)
     if refusal:
         raise HTTPException(status_code=429, detail=refusal)
     llm: LLM = request.app.state.llm.for_run()
-    trace = Trace(user.id, kind, llm, journey_id)
+    trace = Trace(user.id, kind, llm, journey_id, interview_id=interview_id)
     queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
 
     async def emit(event: AgentEvent) -> None:

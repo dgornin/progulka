@@ -11,7 +11,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -125,6 +126,11 @@ class Usage:
         }
 
 
+# Parallel day agents share the request counter. Each task and its children
+# inherit a separate stage counter, so concurrent calls cannot bleed across days.
+stage_usage: ContextVar[tuple[Usage, Usage] | None] = ContextVar("stage_usage", default=None)
+
+
 class LLM(BaseChatModel):
     # Exclude the SDK client from graph serialization and traces.
     client: AsyncOpenAI | None = Field(exclude=True, repr=False)
@@ -228,7 +234,8 @@ class LLM(BaseChatModel):
         replay = self.replay and replay_allowed
         raw = self._cache_get(request) if replay else None
         if raw is not None:
-            self.usage.cached_calls += 1
+            for counter in self._counters():
+                counter.cached_calls += 1
         else:
             if replay:
                 # A rehearsed run that misses here differs from the rehearsal (another
@@ -337,21 +344,28 @@ class LLM(BaseChatModel):
             delay *= 2
         raise LLMError("unreachable")
 
+    def _counters(self) -> Iterator[Usage]:
+        yield self.usage
+        active = stage_usage.get()
+        if active and active[0] is self.usage:
+            yield active[1]
+
     def _count(self, raw: dict[str, Any]) -> None:
         usage = raw.get("usage") or {}
-        self.usage.calls += 1
-        self.usage.prompt_tokens += usage.get("prompt_tokens") or 0
-        self.usage.completion_tokens += usage.get("completion_tokens") or 0
+        prompt = usage.get("prompt_tokens") or 0
+        output = usage.get("completion_tokens") or 0
         cost = usage.get("cost")
         if cost is None and self.provider == "deepseek" and self.model == DEEPSEEK_MODEL:
             # DeepSeek reports tokens, not dollars. Budget at peak rates even on
             # holidays and off-peak hours so the daily guard stays conservative.
             # https://api-docs.deepseek.com/quick_start/pricing/
-            prompt = usage.get("prompt_tokens") or 0
             cached = min(usage.get("prompt_cache_hit_tokens") or 0, prompt)
-            output = usage.get("completion_tokens") or 0
             cost = (0.006 * cached + 0.30 * (prompt - cached) + 1.20 * output) / 1_000_000
-        self.usage.cost_usd += float(cost or 0.0)
+        for counter in self._counters():
+            counter.calls += 1
+            counter.prompt_tokens += prompt
+            counter.completion_tokens += output
+            counter.cost_usd += float(cost or 0.0)
 
     def _cache_key(self, request: dict[str, Any]) -> str:
         blob = json.dumps(request, sort_keys=True, ensure_ascii=False, default=str)

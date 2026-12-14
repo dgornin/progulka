@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { h, usd } from "./ui.js";
+import { h } from "./ui.js";
 
 const kinds = {
   plan: "Планирование", group_plan: "План группы", group_replan: "Правки группы",
@@ -18,47 +18,102 @@ const stages = {
   write: "Описания", feedback: "Правки", memory: "Память",
 };
 
-function eventRow(e) {
+// Some calls cost less than a cent. Keep six decimals without trailing zeroes.
+const cost = value => "$" + Number(value.toFixed(6));
+const seconds = ms => (ms < 1000 ? ms + " мс" : (ms / 1000).toFixed(2) + " с");
+const usageText = usage => [
+  "Вызовов " + usage.llm_calls, "Из кеша " + usage.cached_calls,
+  "Токенов на входе " + usage.prompt_tokens, "На выходе " + usage.completion_tokens,
+].join(" · ");
+
+function timing(item) {
+  if (item.elapsed_ms == null) return null;
+  return h("span", { class: "num trace-metrics" },
+    h("span", {}, seconds(item.elapsed_ms)), h("span", {}, cost(item.cost_usd)));
+}
+
+function spanRow(span, index) {
+  let label = kinds[span.kind];
+  if (span.kind === "clarify") {
+    if (span.status === "question") label = "Вопрос " + (index + 1);
+    if (span.status === "finished") label = index ? "Завершение уточнений" : "Проверка запроса";
+  }
+  return h("div", { class: "trace-span" },
+    h("div", { class: "trace-line" }, h("strong", {}, label || span.kind),
+      h("span", {}, states[span.status] || span.status), timing(span)),
+    h("p", { class: "muted" }, usageText(span.usage)));
+}
+
+// Day agents run concurrently. Match stage boundaries within each day, not
+// with the most recent start in the stream. Older events may lack timings.
+function timeline(events) {
+  const rows = [];
+  const active = new Map();
+  for (const e of events) {
+    const key = e.day ?? "trip";
+    const stack = active.get(key) ?? [];
+    active.set(key, stack);
+    if (e.type === "stage" && e.status === "done") {
+      const i = stack.findLastIndex(row => row.event.name === e.name);
+      if (i >= 0) {
+        const [row] = stack.splice(i, 1);
+        row.end = e;
+        continue;
+      }
+    }
+    const row = { event: e, children: [] };
+    (stack.at(-1)?.children ?? rows).push(row);
+    if (e.type === "stage" && e.status === "start") stack.push(row);
+  }
+  return h("ol", { class: "trace-events" }, rows.map(eventRow));
+}
+
+function eventRow({ event: e, end, children }) {
+  const result = end ?? e;
   const who = e.day != null ? "День " + (e.day + 1) : e.planner ? "Планировщик" : "Поездка";
   let label = "Предупреждение";
   if (e.type === "stage") {
-    const status = e.reason ? states[e.reason] : e.status === "start" ? "Начало" : "Готово";
-    label = [stages[e.name] || e.name, status, e.steps != null && "Шагов " + e.steps,
-      e.fallback && "Переход к сборке по правилам"].filter(Boolean).join(" · ");
+    const status = result.reason ? states[result.reason] : result.status === "start" ? "Без завершения" : "Готово";
+    label = [stages[e.name] || e.name, status, result.steps != null && "Шагов " + result.steps,
+      result.fallback && "Переход к сборке по правилам"].filter(Boolean).join(" · ");
   } else if (e.type.startsWith("tool_")) {
     const status = e.type === "tool_call" ? "Вызов" : e.error ? "Ошибка" : "Ответ";
     label = [e.step && "Шаг " + e.step, e.name, status, e.count != null && "Найдено " + e.count]
       .filter(Boolean).join(" · ");
   }
-  const alert = e.error || e.type === "warning" || (e.reason && e.reason !== "finished");
-  return h("li", { class: alert ? "trace-alert" : "" },
+  const alert = e.error || e.type === "warning" || (result.reason && result.reason !== "finished");
+  const content = h("div", { class: "trace-line" + (alert ? " trace-alert" : "") },
     h("span", { class: "num" }, "+" + (e.ms / 1000).toFixed(2) + " с"),
-    h("span", {}, who), h("span", {}, label));
+    h("span", {}, who + " · " + label), timing(result));
+  return h("li", {}, children.length
+    ? h("details", {}, h("summary", {}, content), h("ol", {}, children.map(eventRow)))
+    : content);
 }
 
 function run(row) {
-  const { usage } = row;
   const details = h("div", { class: "trace-detail" });
   const state = ["finished", "question"].includes(row.status) ? "is-ok" : "is-alert";
+  const spans = row.spans ?? [row];
   const entry = h("details", { class: "trace-entry" },
     h("summary", {},
       h("span", {}, new Date(row.finished_at).toLocaleString("ru-RU")),
       h("strong", {}, kinds[row.kind] || row.kind), h("span", {}, row.email),
       h("span", { class: "tag " + state }, states[row.status] || row.status),
-      h("span", { class: "num" }, (row.elapsed_ms / 1000).toFixed(1) + " с"),
-      h("span", { class: "num" }, usd(row.cost_usd))),
+      h("span", { class: "num", title: "Время работы сервера без ожидания ответов" }, seconds(row.elapsed_ms)),
+      h("span", { class: "num" }, cost(row.cost_usd))),
     h("p", { class: "trace-info" }, [
-      "#" + row.id, row.model, "Вызовов " + usage.llm_calls, "Из кеша " + usage.cached_calls,
-      "Токенов на входе " + usage.prompt_tokens, "На выходе " + usage.completion_tokens,
+      "Трейс " + (row.trace_id ?? row.id), row.model, usageText(row.usage),
       row.journey_id && "Поездка " + row.journey_id,
-    ].filter(Boolean).join(" · ")), details);
+    ].filter(Boolean).join(" · ")),
+    h("div", { class: "trace-tree" }, spans.map(spanRow), details));
   entry.addEventListener("toggle", async () => {
-    if (!entry.open || details.dataset.loaded) return;
+    if (!entry.open || details.dataset.loaded || ["clarify", "voice"].includes(row.kind)) return;
     details.dataset.loaded = "1";
     details.textContent = "Загружаю шаги…";
     try {
+      // Only the final planning span emits pipeline events.
       const events = await api(`/api/admin/traces/${row.id}`);
-      details.replaceChildren(events.length ? h("ol", {}, events.map(eventRow)) : "Нет отдельных этапов.");
+      details.replaceChildren(events.length ? timeline(events) : "Нет отдельных этапов.");
       if (row.omitted) details.append("Пропущено событий из-за лимита " + row.omitted);
     } catch (error) {
       delete details.dataset.loaded;

@@ -32,6 +32,7 @@ async def test_two_adaptive_questions_do_not_replay_model_calls():
     with pytest.raises(InterviewExpired):
         await interviews.answer(1, llm, first["handle"], "повтор")
     result = await interviews.answer(1, llm, second["handle"], "Эрмитаж")
+    assert first["trace_id"] == second["trace_id"] == result["trace_id"]
     assert result["clarifications"] == [
         *context["answers"],
         {"question": "Что уже видели?", "answer": "Эрмитаж"},
@@ -45,7 +46,7 @@ async def test_clear_or_unavailable_goes_straight_to_planning(reply):
     result = await interviews.start(
         1, FakeLLM(structured=[reply]), {"request": "Хочу музеи в Туле"}
     )
-    assert result == {"clarifications": []} and not interviews.pending
+    assert result["clarifications"] == [] and not interviews.pending
 
 
 async def test_repeated_question_stops_and_keeps_answer():
@@ -53,7 +54,7 @@ async def test_repeated_question_stops_and_keeps_answer():
     llm = FakeLLM(structured=[{"question": "Что любите?"}, {"question": " что любите? "}])
     first = await interviews.start(1, llm, {"request": "Казань"})
     result = await interviews.answer(1, llm, first["handle"], "Историю")
-    assert result == {"clarifications": [{"question": "Что любите?", "answer": "Историю"}]}
+    assert result["clarifications"] == [{"question": "Что любите?", "answer": "Историю"}]
 
 
 async def test_expiry_erases_the_checkpoint():

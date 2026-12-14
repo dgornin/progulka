@@ -911,13 +911,21 @@ def test_interview_recovers_missing_city_and_persists_answers(client, pipeline):
     ).json()
     assert second["number"] == 2 and second["choices"]
     result = client.post("/api/clarify", json={"handle": second["handle"], "answer": ""}).json()
-    assert result == {"clarifications": [{"question": first["question"], "answer": "Казань"}]}
+    assert result["clarifications"] == [{"question": first["question"], "answer": "Казань"}]
+    assert first["trace_id"] == second["trace_id"] == result["trace_id"]
     assert not pipeline.calls and not main.limits.running
     _journey_data(client.post("/api/plan", json=result))
     assert pipeline.calls[0]["req"].clarifications[0].answer == "Казань"
     saved = client.get("/api/journeys/j1").json()
     assert saved["request"] == ""
     assert saved["history"][0]["clarifications"] == result["clarifications"]
+    _login(client, *ADMIN)
+    [trace] = client.get("/api/admin/traces").json()["items"]
+    assert trace["trace_id"] == result["trace_id"]
+    assert trace["kind"] == "plan" and trace["journey_id"] == "j1"
+    assert [s["status"] for s in trace["spans"]] == ["question", "question", "finished", "finished"]
+    assert trace["elapsed_ms"] == sum(s["elapsed_ms"] for s in trace["spans"])
+    assert first["handle"] not in json.dumps(trace)
 
 
 def test_interview_skip_and_form_preferences(client, pipeline):
@@ -926,11 +934,11 @@ def test_interview_skip_and_form_preferences(client, pipeline):
     ask = client.post("/api/clarify", json=plan).json()
     assert "Природа и парки" not in ask["choices"]
     answer = {"handle": ask["handle"], "answer": ""}
-    assert client.post("/api/clarify", json=answer).json() == {"clarifications": []}
+    assert client.post("/api/clarify", json=answer).json()["clarifications"] == []
     assert client.post("/api/clarify", json=answer).status_code == 404
     assert client.post("/api/clarify", json={"answer": "Нет"}).status_code == 422
     rich = {"city": "Тула", "preferences": {"more": ["coffee"]}}
-    assert client.post("/api/clarify", json=rich).json() == {"clarifications": []}
+    assert client.post("/api/clarify", json=rich).json()["clarifications"] == []
     assert not pipeline.calls and not main.limits.running
 
 
@@ -1267,3 +1275,51 @@ async def test_disconnect_saves_partial_trace_and_releases_slot(store, monkeypat
     assert item["status"] == "cancelled" and item["cost_usd"] == 0.01
     assert (await store.traces.events(item["id"]))[0]["name"] == "research"
     assert main.limits.running == 0 and main.limits.out_of_budget()
+
+
+def test_trace_includes_preflight_cost_even_without_questions(client, monkeypatch):
+    from tests.test_langchain import scripted_model
+
+    _register(client)
+    model = scripted_model([], {"content": '{"question":null,"choices":[]}'})
+    monkeypatch.setattr(main.app.state, "llm", model)
+    form = {"request": "Казань"}
+    result = client.post("/api/clarify", json=form).json()
+    assert result["clarifications"] == []
+    _journey_data(client.post("/api/plan", json={**form, **result}))
+    _login(client, *ADMIN)
+    [run] = client.get("/api/admin/traces").json()["items"]
+    assert run["trace_id"] == result["trace_id"]
+    assert [s["kind"] for s in run["spans"]] == ["clarify", "plan"]
+    assert [s["cost_usd"] for s in run["spans"]] == [0.001, 0.01]
+    assert run["cost_usd"] == pytest.approx(0.011)
+    assert run["usage"]["prompt_tokens"] == 15
+    assert client.get("/api/admin/stats").json()["llm_cost_total"] == pytest.approx(0.011)
+
+
+def test_trace_link_is_scoped_single_use_and_paged_as_a_unit(client, monkeypatch):
+    from app import traces
+
+    monkeypatch.setattr(traces, "PAGE_SIZE", 1)
+    owner = _register(client)
+    form = {"city": "Казань", "preferences": {"more": ["coffee"]}}
+    result = client.post("/api/clarify", json=form).json()
+    payload = {**form, **result}
+    other = _register(client, "other@example.com")
+    _journey_data(client.post("/api/plan", json=payload))
+    _login(client, owner["email"], PASSWORD)
+    for _ in range(2):
+        _journey_data(client.post("/api/plan", json=payload))
+
+    _login(client, *ADMIN)
+    url = "/api/admin/traces"
+    [foreign] = client.get(url, params={"user_id": other["id"]}).json()["items"]
+    first = client.get(url).json()
+    [retry] = first["items"]
+    second = client.get(url, params={"before": first["before"]}).json()
+    [original] = second["items"]
+    assert original["trace_id"] == result["trace_id"]
+    assert original["journey_id"] == "j2" and len(original["spans"]) == 2
+    assert len({s["trace_id"] for s in (original, retry, foreign)}) == 3
+    assert len(retry["spans"]) == len(foreign["spans"]) == 1
+    assert second["before"] == original["id"]
