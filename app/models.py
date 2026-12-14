@@ -34,6 +34,14 @@ MUST_HAVE_WEIGHT = 0.7
 MAX_DAYS = 7
 
 
+MAX_QUESTIONS = 2
+
+
+class Clarification(BaseModel):
+    question: str = Field(min_length=1, max_length=220)
+    answer: str = Field(min_length=1, max_length=500)
+
+
 class Interest(BaseModel):
     label: str = Field(..., description="What the traveller wants, in their words: 'street art'")
     weight: float = Field(

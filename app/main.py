@@ -43,6 +43,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.types import Scope
 
+from app.agent.clarify import InterviewExpired, Interviews
 from app.agent.speech import transcribe
 from app.agent.tools import tool_schemas
 from app.auth import (
@@ -135,6 +136,7 @@ busy_journeys: set[str] = set()
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # The LLM client first: without a key the app fails at startup, not on a visitor's run.
     app.state.llm = LLM.from_settings(settings)
+    app.state.interviews = Interviews()
     engine = connect(settings.database_url)
     await create_schema(engine)
     store = Store(engine)
@@ -481,6 +483,46 @@ async def admin_journeys(_admin: AdminDep, store: StoreDep) -> list[AdminJourney
     return await store.admin_journeys()
 
 
+class InterviewRequest(PlanRequest, extra="forbid"):
+    """A malformed answer must never be treated as a fresh interview."""
+
+
+class Answer(BaseModel, extra="forbid"):
+    handle: str = Field(max_length=64)
+    answer: str = Field("", max_length=500)
+
+
+# Like speech, an optional preflight spends the daily budget but no route slot
+# or hourly route allowance, especially while the human is thinking.
+interview_calls = SlidingWindow(30, HOUR_S)
+
+
+@app.post("/api/clarify")
+async def clarify(
+    req: InterviewRequest | Answer, request: Request, user: UserDep, store: StoreDep
+) -> dict:
+    client = _client(request)
+    if not user.is_admin:
+        if limits.out_of_budget():
+            raise HTTPException(429, BUDGET_SPENT)
+        if interview_calls.full(client):
+            raise HTTPException(429, "Слишком много уточнений. Можно построить без вопросов.")
+        interview_calls.add(client)
+    llm = request.app.state.llm.for_run()
+    interviews = request.app.state.interviews
+    try:
+        if isinstance(req, Answer):
+            return await interviews.answer(user.id, llm, req.handle, req.answer)
+        profile = await store.get_profile(user.id)
+        data = req.model_dump(mode="json", exclude={"clarifications"}, exclude_none=True)
+        data["profile"] = profile.model_dump(exclude={"diet", "about"}, exclude_none=True)
+        return await interviews.start(user.id, llm, data)
+    except InterviewExpired as e:
+        raise HTTPException(404, str(e)) from e
+    finally:
+        limits.spend(llm.usage.cost_usd)
+
+
 # --- agent runs ---
 
 
@@ -507,7 +549,12 @@ async def plan(
         today = settings.today or datetime.now(MOSCOW).date()
         journey = await plan_journey(req, llm, emit, today=today, profile=profile, memory=facts)
         entry = HistoryEntry(
-            kind="plan", text=req.request or NO_REQUEST_TEXT, cost_usd=llm.usage.cost_usd
+            kind="plan",
+            text=req.request
+            or " · ".join(pair.answer for pair in req.clarifications)
+            or NO_REQUEST_TEXT,
+            clarifications=req.clarifications,
+            cost_usd=llm.usage.cost_usd,
         )
         await store.create_journey(user.id, journey, req.request, req.preferences, entry)
         # A fact points at the day it was learned on; the request of a journey speaks

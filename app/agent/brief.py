@@ -11,21 +11,22 @@ Dates of a multi-day trip: the model reports the range as said ("с 24 по 28 �
 said in the text survives a start date moved in the form's calendar: "5 дней" with
 the form's 1 November is 1-5 November. The cap on the length is the pipeline's.
 
-An empty request makes no LLM call at all: there is nothing to extract, and the
+Without request text or answers there is no LLM call: there is nothing to extract, and the
 form and the profile already say everything the brief needs. That walk is cheaper,
 faster and fully deterministic; its interests come from the panel and the profile
 (app/personalization.py).
 """
 
 import datetime as dt
+import json
 import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.agent.prompts import BRIEF
+from app.agent.prompts import BRIEF, BRIEF_ANSWERS
 from app.llm import LLM, SHORT_REQUEST_TIMEOUT_S
-from app.models import Interest, LocalTime, Pace, TripBrief
+from app.models import Clarification, Interest, LocalTime, Pace, TripBrief
 from app.profile import INTERESTS
 
 DEFAULT_START = dt.time(10, 0)
@@ -100,11 +101,16 @@ async def parse_brief(
     today: dt.date,
     overrides: dict[str, Any] | None = None,
     defaults: dict[str, Any] | None = None,
+    clarifications: list[Clarification] | None = None,
 ) -> TripBrief:
     """Raise ValueError when neither the request, the overrides nor the defaults name a city."""
     fixed = BriefOverrides.model_validate(overrides or {})
     fallback = BriefDefaults.model_validate(defaults or {})
-    draft = await _extract(llm, request_text, today) if request_text.strip() else BriefDraft()
+    draft = (
+        await _extract(llm, request_text, today, clarifications)
+        if request_text.strip() or clarifications
+        else BriefDraft()
+    )
 
     city = fixed.city or draft.city or fallback.city
     if not city:
@@ -143,9 +149,15 @@ async def parse_brief(
     )
 
 
-async def _extract(llm: LLM, request_text: str, today: dt.date) -> BriefDraft:
+async def _extract(
+    llm: LLM, request_text: str, today: dt.date, clarifications: list[Clarification] | None
+) -> BriefDraft:
     system = BRIEF.format(topics=", ".join(f"«{spec.label}»" for spec in INTERESTS.values()))
     prompt = f"Today is {today.isoformat()} ({today.strftime('%A')}).\nRequest:\n{request_text}"
+    if clarifications:
+        system += BRIEF_ANSWERS
+        answers = [pair.model_dump() for pair in clarifications]
+        prompt += "\nFollow-up conversation:\n" + json.dumps(answers, ensure_ascii=False)
     return await llm.structured(
         [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         BriefDraft,

@@ -131,6 +131,7 @@ def _fresh_throttles(monkeypatch, registrations=None, logins=None):
         main, "registrations", SlidingWindow(registrations or main.REGISTRATIONS, window)
     )
     monkeypatch.setattr(main, "transcriptions", SlidingWindow(main.TRANSCRIPTIONS_PER_HOUR, HOUR_S))
+    monkeypatch.setattr(main, "interview_calls", SlidingWindow(30, HOUR_S))
 
 
 @pytest.fixture
@@ -862,3 +863,48 @@ def test_cabinet_root_redirects_to_the_trips(client):
     response = client.get("/app", follow_redirects=False)
     assert response.status_code == 307
     assert response.headers["location"] == "/app/trips"
+
+
+def test_interview_recovers_missing_city_and_persists_answers(client, pipeline):
+    assert client.post("/api/clarify", json={}).status_code == 401
+    _register(client)
+    first = client.post("/api/clarify", json={}).json()
+    assert "город" in first["question"]
+    second = client.post(
+        "/api/clarify", json={"handle": first["handle"], "answer": "Казань"}
+    ).json()
+    assert second["number"] == 2 and second["choices"]
+    result = client.post("/api/clarify", json={"handle": second["handle"], "answer": ""}).json()
+    assert result == {"clarifications": [{"question": first["question"], "answer": "Казань"}]}
+    assert not pipeline.calls and not main.limits.running
+    _journey_data(client.post("/api/plan", json=result))
+    assert pipeline.calls[0]["req"].clarifications[0].answer == "Казань"
+    saved = client.get("/api/journeys/j1").json()
+    assert saved["request"] == ""
+    assert saved["history"][0]["clarifications"] == result["clarifications"]
+
+
+def test_interview_skip_and_form_preferences(client, pipeline):
+    _register(client)
+    plan = {"city": "Тула", "preferences": {"less": ["nature"]}}
+    ask = client.post("/api/clarify", json=plan).json()
+    assert "Природа и парки" not in ask["choices"]
+    answer = {"handle": ask["handle"], "answer": ""}
+    assert client.post("/api/clarify", json=answer).json() == {"clarifications": []}
+    assert client.post("/api/clarify", json=answer).status_code == 404
+    assert client.post("/api/clarify", json={"answer": "Нет"}).status_code == 422
+    rich = {"city": "Тула", "preferences": {"more": ["coffee"]}}
+    assert client.post("/api/clarify", json=rich).json() == {"clarifications": []}
+    assert not pipeline.calls and not main.limits.running
+
+
+def test_interview_respects_budget_and_uses_its_own_rate_limit(client, monkeypatch):
+    _register(client)
+    monkeypatch.setattr(main, "limits", Limits(1, 0.1, 1))
+    monkeypatch.setattr(main, "interview_calls", SlidingWindow(1, HOUR_S))
+    plan = {"city": "Тула"}
+    assert client.post("/api/clarify", json=plan).status_code == 200
+    assert client.post("/api/clarify", json=plan).status_code == 429
+    _journey_data(client.post("/api/plan", json=plan))
+    main.limits.spend(0.1)
+    assert client.post("/api/clarify", json=plan).json()["detail"] == BUDGET_SPENT

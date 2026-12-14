@@ -33,7 +33,7 @@ from app.agent.tools import ResearchState
 from app.db import FACT_COLUMN_CHARS, AuthSession, MemoryFact, User, utcnow
 from app.db import Day as DayRow
 from app.db import Journey as JourneyRow
-from app.models import DayOutline, GeoPoint, HourWeather, Plan, TripBrief
+from app.models import Clarification, DayOutline, GeoPoint, HourWeather, Plan, TripBrief
 from app.pipeline import DayRun, Journey
 from app.profile import Profile, WalkPreferences
 
@@ -67,6 +67,7 @@ class HistoryEntry(BaseModel):
     day: int | None = None  # None for a plan or trip-wide feedback
     days: list[int] = Field(default_factory=list)  # changed days of trip-wide feedback
     text: str  # the request or the feedback, as the traveller typed it
+    clarifications: list[Clarification] = Field(default_factory=list, exclude_if=lambda v: not v)
     reply: str | None = None  # the agent's answer to feedback
     cost_usd: float = 0.0
 

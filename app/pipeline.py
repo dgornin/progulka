@@ -98,8 +98,10 @@ from app.config import settings
 from app.llm import LLM, LLMError
 from app.models import (
     MAX_DAYS,
+    MAX_QUESTIONS,
     AgentEvent,
     Candidate,
+    Clarification,
     DayOutline,
     Emit,
     GeoPoint,
@@ -178,6 +180,7 @@ class PlanRequest(BaseModel):
     end_time: LocalTime | None = None
     start_point: str | None = Field(None, max_length=200)
     preferences: WalkPreferences = Field(default_factory=WalkPreferences)
+    clarifications: list[Clarification] = Field(default_factory=list, max_length=MAX_QUESTIONS)
 
     @field_validator("request")
     @classmethod
@@ -204,8 +207,8 @@ class PlanRequest(BaseModel):
 
 
 def has_place(req: PlanRequest, profile: Profile | None) -> bool:
-    """The request can be planned: its text, the form or the profile names a city."""
-    return bool(req.request or req.city or (profile and profile.home_city))
+    """A city may be in the request, an answer, the form or the profile."""
+    return bool(req.request or req.city or req.clarifications or (profile and profile.home_city))
 
 
 class FeedbackRequest(BaseModel):
@@ -549,6 +552,7 @@ async def _brief(
                 today,
                 overrides=brief_overrides(form, req.preferences),
                 defaults=brief_defaults(profile),
+                clarifications=req.clarifications,
             )
     except ValueError as e:
         raise PipelineError("В запросе не указан город: напишите, куда едете") from e
