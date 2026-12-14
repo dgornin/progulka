@@ -136,6 +136,10 @@ busy_journeys: set[str] = set()
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # The LLM client first: without a key the app fails at startup, not on a visitor's run.
     app.state.llm = LLM.from_settings(settings)
+    audio = settings.speech_settings()
+    app.state.speech = (
+        app.state.llm if audio is settings else LLM.from_settings(audio) if audio else None
+    )
     app.state.interviews = Interviews()
     engine = connect(settings.database_url)
     await create_schema(engine)
@@ -243,8 +247,12 @@ async def admin_page() -> FileResponse:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok", "model": settings.model_name}
+async def health(request: Request) -> dict[str, str | bool]:
+    return {
+        "status": "ok",
+        "model": settings.model_name,
+        "voice": request.app.state.speech is not None,
+    }
 
 
 @app.get("/api/tools")
@@ -414,6 +422,8 @@ async def transcribe_speech(
 ) -> dict[str, str]:
     """Voice input: a recording in, its transcript out, for the request or feedback box."""
     client = _client(request)
+    if request.app.state.speech is None:
+        raise HTTPException(503, "Голосовой ввод не настроен. Введите запрос текстом.")
     counted = not user.is_admin  # the admin is exempt, as from the run limits (limits.py)
     if counted and transcriptions.full(client):
         raise HTTPException(
@@ -425,7 +435,7 @@ async def transcribe_speech(
     _check_recording(body.audio)
     if counted:
         transcriptions.add(client)
-    llm: LLM = request.app.state.llm.for_run()
+    llm: LLM = request.app.state.speech.for_run()
     try:
         text, cost_usd = await transcribe(llm, body.audio)
     except PipelineError as e:

@@ -5,7 +5,7 @@ image runs on a laptop and on a server; docker compose passes .env via env_file.
 """
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
@@ -13,6 +13,10 @@ from dotenv import load_dotenv
 
 REPO = Path(__file__).resolve().parents[1]
 load_dotenv(REPO / ".env")
+
+DEEPSEEK_URL = "https://api.deepseek.com"
+DEEPSEEK_MODEL = "deepseek-flash"
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
 
 
 def _env(name: str, default: str) -> str:
@@ -60,14 +64,37 @@ class Settings:
     demo_password: str = field(repr=False)
     admin_email: str
     admin_password: str = field(repr=False)
+    # The existing server key can keep serving voice after text moves to DeepSeek.
+    openrouter_audio_key: str = field(default="", repr=False)
+
+    def speech_settings(self) -> "Settings | None":
+        if self.base_url != DEEPSEEK_URL:
+            return self
+        if not self.openrouter_audio_key:
+            return None
+        return replace(
+            self,
+            base_url=OPENROUTER_URL,
+            api_key=self.openrouter_audio_key,
+            model_name=self.stt_model,
+            llm_replay=False,
+        )
 
 
 def load_settings() -> Settings:
     data_dir = Path(_env("DATA_DIR", str(REPO / ".data")))
+    # Select the key, model and host together. A stale OpenRouter BASE_URL from
+    # a previous deployment must never receive the DeepSeek credential.
+    deepseek_key = _env("DEEPSEEK_API_KEY", "")
+    legacy_key = _env("API_KEY", "")
+    legacy_url = _env("BASE_URL", OPENROUTER_URL).rstrip("/")
     return Settings(
-        api_key=_env("API_KEY", ""),
-        base_url=_env("BASE_URL", "https://openrouter.ai/api/v1"),
-        model_name=_env("MODEL_NAME", ""),
+        api_key=deepseek_key or legacy_key,
+        base_url=DEEPSEEK_URL if deepseek_key else legacy_url,
+        model_name=DEEPSEEK_MODEL if deepseek_key else _env("MODEL_NAME", ""),
+        openrouter_audio_key=legacy_key
+        if legacy_url == OPENROUTER_URL and legacy_key != deepseek_key
+        else "",
         stt_model=_env("STT_MODEL", "qwen/qwen3.8-omni-flash"),
         temperature=float(_env("LLM_TEMPERATURE", "0.2")),
         reasoning=_env("LLM_REASONING", "off"),

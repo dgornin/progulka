@@ -88,6 +88,7 @@ class FakePipeline:
 def _settings(tmp_path, **changes):
     values = {
         "api_key": "test-key",
+        "base_url": "https://openrouter.ai/api/v1",
         "model_name": "test/model",
         "llm_replay": False,
         "today": None,
@@ -908,3 +909,41 @@ def test_interview_respects_budget_and_uses_its_own_rate_limit(client, monkeypat
     _journey_data(client.post("/api/plan", json=plan))
     main.limits.spend(0.1)
     assert client.post("/api/clarify", json=plan).json()["detail"] == BUDGET_SPENT
+
+
+def test_deepseek_only_disables_audio_without_sending_recordings(tmp_path, monkeypatch, speech):
+    cfg = _settings(
+        tmp_path,
+        base_url="https://api.deepseek.com",
+        model_name="deepseek-flash",
+        openrouter_audio_key="",
+    )
+    monkeypatch.setattr(main, "settings", cfg)
+    _fresh_throttles(monkeypatch)
+    with TestClient(main.app) as client:
+        _register(client)
+        assert client.get("/api/health").json() == {
+            "status": "ok",
+            "model": "deepseek-flash",
+            "voice": False,
+        }
+        assert client.post("/api/transcribe", json={"audio": _wav()}).status_code == 503
+        assert not speech
+
+
+def test_deepseek_keeps_voice_on_its_own_client(tmp_path, monkeypatch, speech):
+    cfg = _settings(
+        tmp_path,
+        base_url="https://api.deepseek.com",
+        model_name="deepseek-flash",
+        openrouter_audio_key="test-audio",
+    )
+    monkeypatch.setattr(main, "settings", cfg)
+    _fresh_throttles(monkeypatch)
+    with TestClient(main.app) as client:
+        _register(client)
+        assert client.get("/api/health").json()["voice"]
+        assert main.app.state.llm.provider == "deepseek"
+        assert main.app.state.speech.provider == "openrouter"
+        assert client.post("/api/transcribe", json={"audio": _wav()}).status_code == 200
+        assert speech == [_wav()]

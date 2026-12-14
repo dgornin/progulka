@@ -1,0 +1,60 @@
+name: Deploy DeepSeek
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: progulka-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    steps:
+      - name: Deploy the selected main commit over SSH
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_HOST:?}" "${DEPLOY_USER:?}" "${DEPLOY_PATH:?}"
+          : "${DEPLOY_SSH_KEY:?}" "${DEPLOY_KNOWN_HOSTS:?}" "${DEEPSEEK_API_KEY:?}"
+          [[ "$DEPLOY_PATH" == /* && "$DEPLOY_PATH" != *$'\n'* ]] || exit 1
+          [[ ! "$DEEPSEEK_API_KEY" =~ [[:space:]] ]] || exit 1
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -f "$ssh_dir/key" "$ssh_dir/known_hosts"; rmdir "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          # Send data on stdin. The remote shell command contains no interpolated secrets.
+          printf '%s\n' "$DEPLOY_PATH" "$GITHUB_SHA" "$DEEPSEEK_API_KEY" |
+            ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o ConnectTimeout=15 -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+              -i "$ssh_dir/key" -p "$DEPLOY_PORT" -l "$DEPLOY_USER" -- "$DEPLOY_HOST" '
+                set -eu
+                IFS= read -r directory
+                IFS= read -r sha
+                IFS= read -r key
+                cd "$directory"
+                test "$(git branch --show-current)" = main
+                git diff --quiet HEAD --
+                git fetch origin refs/heads/main
+                test "$(git rev-parse FETCH_HEAD)" = "$sha" || {
+                  echo "main has changed. Run the workflow again on the latest main." >&2
+                  exit 1
+                }
+                git merge-base --is-ancestor HEAD "$sha"
+                git merge --ff-only "$sha"
+                printf "%s\n" "$key" | bash deploy/activate.sh
+              '

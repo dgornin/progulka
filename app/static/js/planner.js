@@ -1876,7 +1876,8 @@ window.addEventListener("beforeunload", (e) => {
 
 async function checkHealth() {
   try {
-    const { model } = await api("/api/health");
+    const { model, voice } = await api("/api/health");
+    if (voice !== false) mountVoice();
     ui.health.textContent = model || "модель не задана";
     ui.health.dataset.state = "ok";
   } catch {
@@ -1901,6 +1902,9 @@ async function startMap() {
 function mountInputs() {
   ui.calendar.append(calendar.element);
   ui.timeWindow.append(timeRange.element);
+}
+
+function mountVoice() {
   for (const [box, field, label] of [
     [ui.requestBox, ui.request, "Надиктовать запрос"],
     [ui.feedbackBox, ui.feedbackText, "Надиктовать, что изменить"],

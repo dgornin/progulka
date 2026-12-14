@@ -2,6 +2,7 @@ from app.config import load_settings
 
 
 def test_quoted_values_from_docker_env_files_are_unquoted(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     # `docker run --env-file` passes KEY='value' with the quotes.
     monkeypatch.setenv("API_KEY", "'sk-test'")
     monkeypatch.setenv("LLM_TEMPERATURE", '"0.5"')
@@ -62,3 +63,24 @@ def test_the_trip_planner_agent_is_on_unless_turned_off(monkeypatch):
 
     monkeypatch.setenv("TRIP_PLANNER_AGENT", "0")  # the eval's ablation: code assembly only
     assert not load_settings().trip_planner_agent
+
+
+def test_deepseek_uses_its_own_host_and_only_the_old_key_for_voice(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "'deepseek-secret-value'")
+    monkeypatch.setenv("API_KEY", "old-secret-value")
+    monkeypatch.setenv("BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setenv("MODEL_NAME", "old-model")
+    settings = load_settings()
+    assert settings.api_key == "deepseek-secret-value"
+    assert settings.base_url == "https://api.deepseek.com"
+    assert settings.model_name == "deepseek-flash"
+    speech = settings.speech_settings()
+    assert speech.api_key == "old-secret-value"
+    assert speech.base_url == "https://openrouter.ai/api/v1"
+    assert speech.model_name == settings.stt_model
+    assert "secret-value" not in repr(settings) + repr(speech)
+    monkeypatch.setenv("BASE_URL", "https://unrelated.test/v1")
+    assert load_settings().speech_settings() is None
+    monkeypatch.delenv("BASE_URL")
+    monkeypatch.delenv("API_KEY")
+    assert load_settings().speech_settings() is None
