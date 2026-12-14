@@ -611,6 +611,16 @@ DeepSeek Flash выступает судьёй. Для оценки других
      --labels .data/review/labels.json > .data/review/agreement.md
    ```
 
+Для отдельной сверки с Codex уже есть [разметка 16 маршрутов](eval/labels/codex.json).
+Это сравнение двух ИИ. Для независимой оценки человеком сначала заполните пустую
+форму, затем открывайте [пояснения к оценкам Codex](eval/labels/README.md).
+Один и тот же файл `reviews.json` подходит для обеих сверок без повторной оплаты.
+
+```bash
+.venv/bin/python -m eval.judge report .data/review/reviews.json \
+  --labels eval/labels/codex.json > .data/review/agreement-codex.md
+```
+
 Судья получает запрос, критерии из [queries.json](eval/queries.json) и названия
 остановок без меток агента, его оценок и имени модели. Критерии заданы вручную
 по исходным запросам. В Париже судья дополнительно проверяет толпы, которые прежний

@@ -168,16 +168,16 @@ def report(doc: dict, labels: dict | None = None) -> str:
     diffs = []
     compared = 0
     for row in ok:
-        human = (labels or {}).get(row["id"])
-        compared += int(human is not None)
+        reference = (labels or {}).get(row["id"])
+        compared += int(reference is not None)
         for i, (c, v) in enumerate(zip(row["data"]["criteria"], row["verdicts"], strict=True)):
             kind, answer = c["kind"], v["presence"]
             counts[row["system"], kind, answer] += 1
-            if human is not None:
+            if reference is not None:
                 counts[kind, "total"] += 1
-                counts[kind, "match"] += int(answer == human[i])
-                if answer != human[i]:
-                    diffs.append(f"- {row['id']} · {c['topic']} · {human[i]} / {answer}")
+                counts[kind, "match"] += int(answer == reference[i])
+                if answer != reference[i]:
+                    diffs.append(f"- {row['id']} · {c['topic']} · {reference[i]} / {answer}")
     cost = sum(r["usage"]["cost_usd"] for r in rows)
     calls = sum(r["usage"]["llm_calls"] for r in rows)
     lines = [
@@ -205,12 +205,12 @@ def report(doc: dict, labels: dict | None = None) -> str:
     if labels is None:
         lines.append("Ручная разметка не предоставлена. Согласие с человеком не измерено.")
     else:
-        lines.append(f"Сверено с человеком {compared} из {len(labels)} размеченных маршрутов.")
+        lines.append(f"Сверено с разметкой {compared} из {len(labels)} размеченных маршрутов.")
         for kind, title in [("interest", "Интересы"), ("avoid", "Запреты")]:
             score = fraction(counts[kind, "match"], counts[kind, "total"])
             lines.append(f"- {title} · точное совпадение с учётом unsure · {score}")
         if diffs:
-            lines += ["", "## Расхождения (человек / судья)", *diffs]
+            lines += ["", "## Расхождения (разметка / судья)", *diffs]
     for r in rows:
         if "error" in r:
             lines.append(f"- Ошибка {r['id']} · {r['error']}")
@@ -230,7 +230,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.action == "report":
         labels = json.loads(args.labels.read_text()) if args.labels else None
-        print(report(json.loads(args.results.read_text()), labels))
+        summary = report(json.loads(args.results.read_text()), labels)
+        if args.labels:
+            summary += f"\nФайл разметки — `{args.labels.name}`.\n"
+        print(summary)
         return
     routes = cases(args.source)
     out = args.out

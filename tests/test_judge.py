@@ -103,3 +103,19 @@ async def test_wrong_provider_fails_before_network(tmp_path, monkeypatch):
     monkeypatch.setattr(judge, "settings", replace(judge.settings, base_url="https://unused.test"))
     with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
         await judge.run([sample()], tmp_path / "unused.json")
+
+
+def test_codex_labels_cover_the_reference_set_without_claiming_human_review():
+    routes = judge.cases(judge.DEFAULT)
+    labels = json.loads((judge.HERE / "labels/codex.json").read_text())
+    assert labels.keys() == {r["id"] for r in routes}
+    for route in routes:
+        values = labels[route["id"]]
+        assert len(values) == len(route["data"]["criteria"])
+        assert set(values) <= set(judge.ANSWERS)
+
+    case = sample()
+    row = {**case, **reply(), "usage": {"cost_usd": 0, "llm_calls": 1}}
+    text = judge.report({"judge": "mock", "routes": [row]}, {row["id"]: labels[row["id"]]})
+    assert "Сверено с разметкой 1 из 1" in text
+    assert "человек" not in text
