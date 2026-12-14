@@ -590,3 +590,21 @@ def test_rain_from_feedback_marks_the_remaining_hours_rainy():
 
     assert [h.time.hour for h in hours] == [15, 16, 17]
     assert all(h.precipitation_probability == 100 for h in hours)
+
+
+async def test_companions_inform_brief_but_never_personal_memory(sources):
+    llm = FakeLLM(
+        turns=_research_turns(),
+        structured={
+            "BriefDraft": [_brief_reply()],
+            "PlanTexts": [_texts([p.id for p in PLACES])],
+            "LearnedFacts": [{"facts": []}],
+        },
+    )
+    req = pipeline.PlanRequest(request="Казань, с 10 до 13")
+    req._wishes = ["Я люблю историю", "Хочу в старый город"]
+    await pipeline.plan_journey(req, llm, Recorder(), DAY, memory=[])
+    prompt = llm.seen[0][1]["content"]
+    assert all(wish in prompt for wish in req._wishes)
+    [memory] = [m for m in llm.seen if m[0]["content"] == MEMORY]
+    assert json.loads(memory[1]["content"])["messages"] == [req.request]

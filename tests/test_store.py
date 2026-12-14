@@ -339,3 +339,57 @@ async def test_a_migration_cut_short_between_its_drops_finishes_at_the_next_star
     with sqlite3.connect(path) as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(trips)")}
     assert columns == DAY_COLUMNS
+
+
+async def test_two_people_claim_one_invite_and_only_one_sees_the_public_route(store, make_journey):
+    import asyncio
+
+    owner = await _user(store)
+    a = await _user(store, "a@example.com")
+    b = await _user(store, "b@example.com")
+    journey = make_journey()
+    plan = journey.days[0].plan
+    plan.brief.notes = "private diet"
+    plan.summary = "private summary"
+    plan.stops[0].blurb = "private blurb"
+    plan.stops[0].tip = "private tip"
+    await _create(store, owner, journey, text="private request")
+    gid = await store.groups.create(owner.id, "", journey.id)
+    await store.groups.invite(owner.id, gid, "one-use")
+    guests = [a.id, b.id]
+    joined = await asyncio.gather(*(store.groups.join(uid, "one-use") for uid in guests))
+    assert joined.count(gid) == 1 and joined.count(None) == 1
+    winner = guests[joined.index(gid)]
+    assert await store.get_journey(guests[joined.index(None)], journey.id) is None
+    assert await store.load_journey(winner, journey.id) is None
+    assert "private" not in (await store.get_journey(winner, journey.id)).model_dump_json()
+    assert "private diet" in (await store.get_journey(owner.id, journey.id)).model_dump_json()
+    assert await store.delete_journey(owner.id, journey.id)
+    assert await store.groups.get(winner, gid) is None
+    assert await store.list_journeys(winner) == []
+
+
+async def test_group_capacity_and_closed_draft_rollback(store, make_journey):
+    from app.groups import MAX_COMPANIONS, GroupConflict
+
+    owner = await _user(store)
+    gid = await store.groups.create(owner.id, "Весна", None)
+    for i in range(MAX_COMPANIONS):
+        user = await _user(store, f"{i}@example.com")
+        await store.groups.invite(owner.id, gid, str(i))
+        assert await store.groups.join(user.id, str(i)) == gid
+    other = await _user(store, "other@example.com")
+    await store.groups.invite(owner.id, gid, "extra")
+    with pytest.raises(GroupConflict):
+        await store.groups.join(other.id, "extra")
+    assert await store.groups.close(owner.id, gid)
+    with pytest.raises(LookupError):
+        await store.create_journey(
+            owner.id,
+            make_journey(),
+            "",
+            WalkPreferences(),
+            HistoryEntry(kind="plan", text="test"),
+            group_id=gid,
+        )
+    assert await store.list_journeys(owner.id) == []
