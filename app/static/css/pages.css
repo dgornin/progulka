@@ -457,3 +457,10 @@ button.chip-suggest { min-height: 34px; padding: 4px 12px; border-style: dashed;
 .tag.is-admin { background: var(--route-tint); font-weight: 600; color: var(--route-deep); }
 .cell-title { font-weight: 500; }
 .admin-forbidden { padding: 56px 24px; }
+
+.trip-drafts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); gap: 16px; margin-bottom: 20px; }
+.trip-draft { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; padding: 20px; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
+.trip-draft:hover { border-color: var(--route); }
+.trip-draft strong { font: 600 1.4rem/1.2 var(--serif); }
+.trip-draft span:last-child { grid-column: 2; grid-row: 1 / 4; align-self: center; font-size: 1.6rem; color: var(--route); }
+.trip-meta .tag { margin-left: 8px; }

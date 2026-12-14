@@ -124,7 +124,9 @@ export async function requireUser() {
   const user = await currentUser();
   if (user) return user;
   const next = encodeURIComponent(location.pathname + location.search);
-  location.assign(`/login?next=${next}`);
+  // Invitations stay in the fragment, never in the request URL or referrer.
+  const invite = location.pathname === "/app/trips" ? location.hash : "";
+  location.assign(`/login?next=${next}${invite}`);
   return new Promise(() => {});
 }
 

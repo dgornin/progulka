@@ -82,7 +82,7 @@ from datetime import date, datetime, time, timedelta
 from itertools import pairwise
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from app.agent.brief import parse_brief
 from app.agent.journey_replanner import interpret_journey_feedback, validate_edit
@@ -171,6 +171,8 @@ class PlanRequest(BaseModel):
     """The planner form. The text may be empty when the city is known from the form or
     from the profile: then the brief is built from the structured inputs alone."""
 
+    # Snapshot from the authenticated group, separate from the text used to learn memory.
+    _wishes: list[str] = PrivateAttr(default_factory=list)
     request: str = Field("", max_length=2000)
     city: str | None = Field(None, max_length=100)
     date_from: date | None = None
@@ -553,6 +555,7 @@ async def _brief(
                 overrides=brief_overrides(form, req.preferences),
                 defaults=brief_defaults(profile),
                 clarifications=req.clarifications,
+                wishes=req._wishes,
             )
     except ValueError as e:
         raise PipelineError("В запросе не указан город: напишите, куда едете") from e

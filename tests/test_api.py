@@ -947,3 +947,125 @@ def test_deepseek_keeps_voice_on_its_own_client(tmp_path, monkeypatch, speech):
         assert main.app.state.speech.provider == "openrouter"
         assert client.post("/api/transcribe", json={"audio": _wav()}).status_code == 200
         assert speech == [_wav()]
+
+
+def _group(client, **body):
+    response = client.post("/api/groups", json=body)
+    assert response.status_code == 201, response.text
+    return "/api/groups/" + response.json()["id"]
+
+
+def _invite(client, group):
+    response = client.post(group + "/invite")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_shared_planning(client, pipeline, existing):
+    owner = _register(client)
+    trip = "/api/journeys/j1"
+    if existing:
+        _journey_data(client.post("/api/plan", json={"request": "Секретный запрос"}))
+        group = _group(client, journey_id="j1")
+    else:
+        group = _group(client, title="Петербург")
+    gid = group.split("/")[-1]
+    invite = _invite(client, group)
+    assert invite["token"] not in client.get(group).text
+
+    boris = _register(client, "boris@example.com", "Борис")
+    assert client.get(group).status_code == 404
+    assert client.post("/api/groups/join", json=invite).json() == {"id": gid}
+    assert client.post(group + "/invite").status_code == 404
+    assert client.delete(group).status_code == 404
+    assert client.delete(f"{group}/members/{owner['id']}").status_code == 404
+    assert client.put(group + "/wish", json={"wish": "  Больше   парков "}).status_code == 204
+    assert client.put(group + "/wish", json={"wish": "я" * 151}).status_code == 422
+    body = {"wishes": ["Больше парков"]}
+    assert client.post(group + "/replan", json=body).status_code == 404
+    plan = {**THREE_DAYS, "group_id": gid}
+    assert client.post("/api/plan", json=plan).status_code == 404
+    if not existing:
+        assert client.get("/api/groups").json()[0]["id"] == gid
+        _login(client, owner["email"], PASSWORD)
+        _journey_data(client.post("/api/plan", json=plan))
+        assert pipeline.calls[0]["req"]._wishes == body["wishes"]
+        assert client.post("/api/plan", json=plan).status_code == 409
+        _login(client, boris["email"], PASSWORD)
+    assert client.get("/api/groups").json() == []
+    [card] = client.get("/api/journeys").json()
+    assert not card["is_owner"] and card["group_id"] == gid
+    guest = client.get(trip).json()
+    assert not guest["is_owner"] and guest["journey"]["days"]
+    assert not {"request", "preferences", "history"} & guest.keys()
+    assert not guest["journey"]["days"][0]["plan"]["brief"]["interests"]
+    assert _feedback(client, feedback="Нельзя").status_code == 404
+    assert client.post(trip + "/feedback", json={"feedback": "Нельзя"}).status_code == 404
+    assert client.delete(trip).status_code == 404
+    assert client.post("/api/groups", json={"journey_id": "j1"}).status_code == 404
+    _register(client, "eve@example.com", "Ева")
+    assert client.post("/api/groups/join", json=invite).status_code == 404
+    assert client.get(trip).status_code == client.get(group).status_code == 404
+    _login(client, owner["email"], PASSWORD)
+    assert client.get(group).json()["members"] == [
+        {"user_id": boris["id"], "name": "Борис", "wish": "Больше парков"}
+    ]
+    assert client.post(group + "/replan", json={"wishes": ["старое"]}).status_code == 409
+    memory = client.get("/api/memory").json()
+    result = _journey_data(client.post(group + "/replan", json=body))
+    assert "Больше парков" in pipeline.calls[-1]["req"].feedback
+    assert pipeline.calls[-1]["memory"] is None
+    assert result["learned"] == [] and client.get("/api/memory").json() == memory
+    assert client.get(trip).json()["history"][-1]["kind"] == "feedback"
+    _login(client, boris["email"], PASSWORD)
+    after = client.get(trip).json()
+    assert after["updated_at"] != guest["updated_at"]
+    assert after["journey"]["days"][0]["plan"]["title"] == (
+        "Без лишнего" if existing else "Обновлённый день 1"
+    )
+    if existing:
+        _login(client, owner["email"], PASSWORD)
+    assert client.delete(f"{group}/members/{boris['id']}").status_code == 204
+    _login(client, boris["email"], PASSWORD)
+    assert client.get("/api/journeys").json() == []
+    assert client.get(group).status_code == client.get(trip).status_code == 404
+    assert client.put(group + "/wish", json={"wish": "ещё"}).status_code == 404
+
+
+def test_invitation_lifecycle(client, monkeypatch):
+    from datetime import timedelta
+
+    from app import groups
+
+    owner = _register(client)
+    group = _group(client)
+    first = _invite(client, group)
+    second = _invite(client, group)
+    assert client.post("/api/groups/join", json=second).status_code == 404
+    _login(client, *DEMO)
+    assert client.post("/api/groups", json={}).status_code == 403
+    assert client.post("/api/groups/join", json=second).status_code == 403
+    guest = _register(client, "guest@example.com")
+    assert client.post("/api/groups/join", json=first).status_code == 404
+    assert client.post("/api/groups/join", json=second).status_code == 200
+    _login(client, owner["email"], PASSWORD)
+    revoked = _invite(client, group)
+    assert client.delete(group + "/invite").status_code == 204
+    other = _register(client, "other@example.com")
+    assert client.post("/api/groups/join", json=revoked).status_code == 404
+    _login(client, owner["email"], PASSWORD)
+    third = _invite(client, group)
+    _login(client, guest["email"], PASSWORD)
+    assert client.post("/api/groups/join", json=third).status_code == 409
+    _login(client, other["email"], PASSWORD)
+    with monkeypatch.context() as m:
+        later = groups.utcnow() + timedelta(days=3)
+        m.setattr(groups, "utcnow", lambda: later)
+        assert client.post("/api/groups/join", json=third).status_code == 404
+    assert client.post("/api/groups/join", json=third).status_code == 200
+    assert client.delete(f"{group}/members/{guest['id']}").status_code == 404
+    _login(client, owner["email"], PASSWORD)
+    assert client.delete(group).status_code == 204
+    _login(client, guest["email"], PASSWORD)
+    assert client.get(group).status_code == 404

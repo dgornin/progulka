@@ -35,6 +35,7 @@
 import { ApiError, api, requireUser, streamEvents } from "./api.js";
 import { RangeCalendar, addDays, daysInRange, rangeLabel, rangeText, shortDay } from "./calendar.js";
 import { clarify } from "./clarify.js";
+import { planningGroup } from "./group.js";
 import { renderNav } from "./nav.js";
 import { createRouteMap, dayColor } from "./planner-map.js";
 import { TimeRange, clock as minutesClock, minutesOf, spanText, wireTime } from "./time-range.js";
@@ -139,7 +140,9 @@ const REFUSAL_HINTS = {
   429: "Лимиты берегут общий ключ API демо.",
 };
 
+let group;
 const state = {
+  guest: false,
   user: null,
   busy: false,
   journeyId: null,
@@ -360,6 +363,7 @@ function dispatch(event) {
 
 function setBusy(busy, kind = null) {
   state.busy = busy;
+  $("#group-panel").inert = busy;
   document.body.classList.toggle("is-busy", busy);
   // Only what starts or changes a run is locked: the days, the map and the trace stay
   // usable while the agent works, and leaving the page asks first (see the bottom).
@@ -389,6 +393,7 @@ function beginRun(kind, title, day) {
   };
   ui.hint.hidden = true;
   if (kind === "plan") {
+    if (state.journeyId) group.reset(null);
     ui.log.replaceChildren();
     const fields = state.submitted?.fields ?? {};
     Object.assign(state, {
@@ -840,6 +845,7 @@ function onJourney({ journey_id: id, journey, usage, reply, learned = [] }) {
   if (!journey) return; // endRun reports a run that ended without a journey
   state.run.gotJourney = true;
   state.cost = usage ? usageText(usage) : null;
+  if (state.run.kind === "plan") group.published(id ?? journey.id);
   showJourney(id ?? journey.id, journey);
   showReply(reply, state.run.day);
   const plans = journey.days.map((day) => day.plan);
@@ -1168,7 +1174,7 @@ function stopItem(stop, index, violations, day) {
         "div",
         { class: "stop-foot" },
         placeLinks(place),
-        h(
+        !state.guest && h(
           "button",
           {
             class: "remove",
@@ -1252,8 +1258,8 @@ function renderDay(index) {
       stops.map((stop, i) => [legItem(stop, i), stopItem(stop, i, violationsOf(stop.place.id), day.index)]),
       last ? endpointItem(hhmm(last.depart), multi ? `Конец дня ${day.index + 1}` : "Конец прогулки", "is-end", stops.length) : null,
     ),
-    plan.dropped.length ? h("p", { class: "dropped" }, h("b", {}, "Не поместились: "), droppedText(plan.dropped)) : null,
-    multi ? dayNav(day.index) : null,
+    ...(plan.dropped.length ? [h("p", { class: "dropped" }, h("b", {}, "Не поместились: "), droppedText(plan.dropped))] : []),
+    ...(multi ? [dayNav(day.index)] : []),
   );
   ui.plan.scrollTop = 0;
 }
@@ -1346,7 +1352,7 @@ function renderReply() {
 
 /** The all-days view edits the trip; selecting a day keeps the focused edit flow. */
 function renderFeedbackTarget() {
-  if (!state.journey) {
+  if (state.guest || !state.journey) {
     ui.feedback.hidden = true;
     return;
   }
@@ -1479,7 +1485,13 @@ function renderHistory(runs, journey) {
 async function loadJourney(pathId) {
   showEmpty("Открываю путешествие…", "Загружаю сохранённые маршруты.");
   try {
-    openJourney(await api(`/api/journeys/${pathId}`));
+    const detail = await api(`/api/journeys/${pathId}`);
+    if (detail.is_owner) openJourney(detail);
+    else {
+      guestMode();
+      showJourney(detail.journey.id, detail.journey);
+    }
+    await group.connect(detail.group_id, detail.journey.id, detail.updated_at);
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) await requireUser();
     const missing = error instanceof ApiError && error.status === 404;
@@ -1834,6 +1846,8 @@ ui.composer.addEventListener("submit", async (e) => {
     ui.request.focus();
     return;
   }
+  const draft = group.draft();
+  if (draft) payload.group_id = draft;
   state.submitted = body;
   const title = body.request || body.clarifications?.map((pair) => pair.answer).join(" · ");
   run("/api/plan", payload, "plan", title || NO_REQUEST_TEXT);
@@ -1918,6 +1932,43 @@ function mountVoice() {
   }
 }
 
+function guestMode() {
+  state.guest = true;
+  ui.composer.hidden = true;
+  $(".trace").hidden = true;
+}
+
+async function setupGroup(journeyId) {
+  group = planningGroup(state.user, {
+    busy: () => state.busy,
+    replan: (gid, wishes) => run(`/api/groups/${gid}/replan`, { wishes }, "feedback",
+      "Учесть пожелания группы", several() ? null : 0),
+    refreshRoute: async (id) => {
+      const detail = await api(`/api/journeys/${encodeURIComponent(id)}`);
+      showJourney(detail.journey.id, detail.journey);
+      toast("Организатор обновил маршрут", "ok");
+      return detail.updated_at;
+    },
+  });
+  if (journeyId) return loadJourney(journeyId);
+  const gid = new URLSearchParams(location.search).get("group");
+  if (!gid) return group.reset(null);
+  if (state.user.is_demo) return location.replace("/app/trips");
+  let draft;
+  try {
+    draft = await group.connect(gid, null);
+  } catch (error) {
+    guestMode();
+    showEmpty("Группа недоступна", error.message, h("a", { class: "btn", href: "/app/trips" }, "Мои путешествия"));
+    return;
+  }
+  if (!draft) return;
+  if (!draft.is_owner) {
+    guestMode();
+    showEmpty("Собираем пожелания", "Добавьте своё пожелание в группе. Готовый маршрут появится здесь автоматически.");
+  }
+}
+
 async function main() {
   mountInputs();
   state.user = await requireUser();
@@ -1946,7 +1997,7 @@ async function main() {
     state.catalog = catalog;
     buildTune(catalog);
   }
-  if (journeyId) await loadJourney(journeyId);
+  await setupGroup(journeyId);
   // Enabled only now: a run started before the map exists would miss its first events.
   ui.build.disabled = false;
 }

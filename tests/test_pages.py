@@ -12,13 +12,13 @@ from app import main
 from app.models import MAX_DAYS
 
 STATIC = main.STATIC
-SCRIPTS = ("landing.js", "auth.js", "trips.js", "nav.js", "api.js")
+SCRIPTS = ("landing.js", "auth.js", "trips.js", "nav.js", "api.js", "group.js")
 # "/app/trips/{journey_id}" -> a pattern any one path segment fills
-ROUTES = [
-    re.compile(re.sub(r"\\\{\w+\\\}", "[^/]+", re.escape(route.path)))
-    for route in main.app.routes
-    if isinstance(route, Route)
-]
+# FastAPI's included routers are lazy. OpenAPI expands them, while the HTML
+# pages deliberately excluded from OpenAPI are direct Starlette routes.
+PATHS = {route.path for route in main.app.routes if isinstance(route, Route)}
+PATHS.update(main.app.openapi()["paths"])
+ROUTES = [re.compile(re.sub(r"\\\{\w+\\\}", "[^/]+", re.escape(path))) for path in PATHS]
 
 
 def _js(name: str) -> str:
@@ -33,7 +33,12 @@ def _served(path: str) -> bool:
 
 @pytest.mark.parametrize(
     ("page", "script"),
-    [("landing.html", "landing.js"), ("auth.html", "auth.js"), ("trips.html", "trips.js")],
+    [
+        ("landing.html", "landing.js"),
+        ("auth.html", "auth.js"),
+        ("trips.html", "trips.js"),
+        ("planner.html", "group.js"),
+    ],
 )
 def test_every_element_a_script_looks_up_is_on_its_page(page, script):
     js = _js(script)
@@ -49,7 +54,7 @@ def test_links_lead_to_pages_the_server_serves():
     for page in ("landing.html", "auth.html", "trips.html"):
         links |= set(re.findall(r'href="(/[^"?#]*)', (STATIC / page).read_text()))
     for script in SCRIPTS:
-        links |= set(re.findall(r'["`](/app[^"`?]*)', _js(script)))
+        links |= set(re.findall(r'["`](/app[^"`?#]*)', _js(script)))
     links = {link for link in links if not link.startswith("/static/")}
     assert {"/register", "/login", "/app/trips", "/app/new", "/app/profile"} <= links
     assert not sorted(link for link in links if not _served(link))

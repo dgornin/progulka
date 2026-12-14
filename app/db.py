@@ -128,6 +128,31 @@ class Journey(Base):
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
 
 
+class PlanningGroup(Base):
+    """A draft is attached to one journey when the organizer saves a successful plan."""
+
+    __tablename__ = "planning_groups"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(100))
+    journey_id: Mapped[str | None] = mapped_column(
+        ForeignKey("journeys.id", ondelete="CASCADE"), unique=True
+    )
+    invite_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    invite_until: Mapped[datetime | None]
+
+
+class Companion(Base):
+    __tablename__ = "companions"
+    group_id: Mapped[str] = mapped_column(
+        ForeignKey("planning_groups.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    wish: Mapped[str] = mapped_column(String(150), default="")
+
+
 class Day(Base):
     """One day of a journey: its route and the research state feedback continues from."""
 

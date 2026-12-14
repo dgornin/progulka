@@ -45,6 +45,7 @@ function safeNext() {
 }
 
 function destination(user) {
+  if (location.hash.startsWith("#join=")) return "/app/trips" + location.hash;
   return safeNext() ?? (user.onboarded ? "/app/trips" : "/app/onboarding");
 }
 
@@ -59,7 +60,7 @@ function showTab(name, { focus = false } = {}) {
   $("#auth-title").textContent = current.title;
   $("#auth-lead").textContent = current.lead;
   document.title = current.page;
-  if (location.pathname !== current.path) history.replaceState(null, "", current.path + location.search);
+  if (location.pathname !== current.path) history.replaceState(null, "", current.path + location.search + location.hash);
   if (focus) current.tab.focus();
 }
 
@@ -117,7 +118,7 @@ async function signUp(details, container, button) {
   showAlert(container, null);
   try {
     await api("/api/auth/register", { method: "POST", body: details });
-    location.assign("/app/onboarding");
+    location.assign(location.hash.startsWith("#join=") ? "/app/trips" + location.hash : "/app/onboarding");
   } catch (error) {
     setBusy(button, false, label);
     showAlert(container, error.message);

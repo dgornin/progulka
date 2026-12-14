@@ -30,9 +30,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent.memory import fact_key
 from app.agent.tools import ResearchState
-from app.db import FACT_COLUMN_CHARS, AuthSession, MemoryFact, User, utcnow
+from app.db import FACT_COLUMN_CHARS, AuthSession, MemoryFact, PlanningGroup, User, utcnow
 from app.db import Day as DayRow
 from app.db import Journey as JourneyRow
+from app.groups import GroupStore, shared_journeys
 from app.models import Clarification, DayOutline, GeoPoint, HourWeather, Plan, TripBrief
 from app.pipeline import DayRun, Journey
 from app.profile import Profile, WalkPreferences
@@ -95,6 +96,8 @@ class JourneyView(BaseModel):
 
 
 class JourneySummary(BaseModel):
+    is_owner: bool
+    group_id: str | None
     id: str
     title: str
     city: str
@@ -107,8 +110,14 @@ class JourneySummary(BaseModel):
     updated_at: datetime
 
 
-class JourneyDetail(BaseModel):
+class SharedRoute(BaseModel):
     journey: JourneyView
+    group_id: str | None
+    is_owner: bool
+    updated_at: datetime
+
+
+class JourneyDetail(SharedRoute):
     history: list[HistoryEntry]
     request: str
     preferences: WalkPreferences
@@ -166,6 +175,7 @@ class Store:
     def __init__(self, engine: AsyncEngine):
         # Rows are read after their transaction commits: nothing may lazy-load later.
         self._db = async_sessionmaker(engine, expire_on_commit=False)
+        self.groups = GroupStore(self._db)
 
     # --- accounts and login sessions ---
 
@@ -327,6 +337,7 @@ class Store:
         request: str,
         preferences: WalkPreferences,
         entry: HistoryEntry,
+        group_id: str | None = None,
     ) -> None:
         row = JourneyRow(
             id=journey.id,
@@ -349,6 +360,15 @@ class Store:
             # two the unit of work does not order the INSERTs by that foreign key.
             await s.flush()
             s.add_all(days)
+            if group_id:
+                # A dismissed or already published draft must never share a later trip.
+                result = await s.execute(
+                    update(PlanningGroup)
+                    .filter_by(id=group_id, owner_id=user_id, journey_id=None)
+                    .values(journey_id=journey.id)
+                )
+                if not result.rowcount:
+                    raise LookupError("Группа закрыта или маршрут уже построен")
 
     async def update_journey(self, user_id: int, journey: Journey, entry: HistoryEntry) -> None:
         """All affected day rows and history commit in one transaction. Untouched
@@ -378,6 +398,8 @@ class Store:
             rows = await s.execute(
                 select(
                     JourneyRow.id,
+                    (JourneyRow.user_id == user_id).label("is_owner"),
+                    PlanningGroup.id.label("group_id"),
                     JourneyRow.title,
                     JourneyRow.city,
                     JourneyRow.date_from,
@@ -389,18 +411,41 @@ class Store:
                     JourneyRow.updated_at,
                 )
                 .join(_DAY_TOTALS, _DAY_TOTALS.c.journey_id == JourneyRow.id)
-                .where(JourneyRow.user_id == user_id)
+                .outerjoin(PlanningGroup, PlanningGroup.journey_id == JourneyRow.id)
+                .where(
+                    (JourneyRow.user_id == user_id) | JourneyRow.id.in_(shared_journeys(user_id))
+                )
                 .order_by(JourneyRow.updated_at.desc())
             )
             return [JourneySummary(**row._mapping) for row in rows]
 
-    async def get_journey(self, user_id: int, journey_id: str) -> JourneyDetail | None:
-        found = await self._load(user_id, journey_id)
-        if found is None:
-            return None
-        row, days = found
+    async def get_journey(
+        self, user_id: int, journey_id: str
+    ) -> JourneyDetail | SharedRoute | None:
+        async with self._db() as s:
+            result = await s.execute(
+                select(JourneyRow, PlanningGroup.id)
+                .outerjoin(PlanningGroup, PlanningGroup.journey_id == JourneyRow.id)
+                .where(
+                    JourneyRow.id == journey_id,
+                    (JourneyRow.user_id == user_id) | JourneyRow.id.in_(shared_journeys(user_id)),
+                )
+            )
+            found = result.one_or_none()
+            if found is None:
+                return None
+            row, gid = found
+            days = await self._days(s, journey_id)
+        view = journey_view(_journey(row, days))
+        if row.user_id != user_id:
+            return SharedRoute(
+                journey=_shared_route(view), group_id=gid, is_owner=False, updated_at=row.updated_at
+            )
         return JourneyDetail(
-            journey=journey_view(_journey(row, days)),
+            journey=view,
+            group_id=gid,
+            is_owner=True,
+            updated_at=row.updated_at,
             history=_HISTORY.validate_python(row.history),
             request=row.request,
             preferences=WalkPreferences.model_validate(row.preferences),
@@ -429,10 +474,14 @@ class Store:
             row = await self._owned_journey(s, user_id, journey_id)
             if row is None:
                 return None
-            days = await s.scalars(
-                select(DayRow).where(DayRow.journey_id == row.id).order_by(DayRow.day_index)
-            )
-            return row, list(days)
+            return row, await self._days(s, row.id)
+
+    @staticmethod
+    async def _days(s: AsyncSession, journey_id: str) -> list[DayRow]:
+        days = await s.scalars(
+            select(DayRow).where(DayRow.journey_id == journey_id).order_by(DayRow.day_index)
+        )
+        return list(days)
 
     @staticmethod
     async def _owned_journey(s: AsyncSession, user_id: int, journey_id: str) -> JourneyRow | None:
@@ -572,6 +621,32 @@ def journey_view(journey: Journey) -> JourneyView:
             for day, run in zip(journey.outline, journey.days, strict=True)
         ],
     )
+
+
+def _shared_route(view: JourneyView) -> JourneyView:
+    """Only share the published itinerary. The full brief can contain personal notes."""
+    for outline in view.outline:
+        outline.focus = []
+        outline.must_include = []
+    for day in view.days:
+        plan = day.plan
+        brief = plan.brief
+        plan.brief = TripBrief(
+            city=brief.city, date=brief.date, start_time=brief.start_time, end_time=brief.end_time
+        )
+        # Writer prose can refer to the owner's diet or memories. The public
+        # place description is safe to show in its place.
+        plan.summary = None
+        plan.dropped = []
+        plan.violations = [
+            v for v in plan.violations if v.code in {"closed_at_visit", "over_time", "rain_outdoor"}
+        ]
+        for stop in plan.stops:
+            stop.interests = []
+            stop.reason = ""
+            stop.blurb = (stop.place.description or "")[:350] or None
+            stop.tip = None
+    return view
 
 
 def _dates(brief: TripBrief) -> tuple[date, date]:

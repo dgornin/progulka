@@ -1310,3 +1310,20 @@ button.pick-day { min-height: 36px; padding: 5px 13px; font-size: 0.9rem; }
 .interview-toggle .field-hint { display: block; margin-top: 3px; font-weight: 400; }
 .recap-answer { border-left: 2px solid var(--route); padding-left: 10px; overflow-wrap: anywhere; font-size: .9rem; }
 .recap-answer span { display: block; color: var(--muted); font-size: .83rem; }
+
+/* The group stays above both the new trip form and the saved itinerary. */
+.group-panel { flex: none; padding: 14px 18px; border-top: 3px solid var(--route); }
+.group-panel summary { width: 100%; }
+.group-panel .count { margin-left: auto; }
+#group-body, .group-tools { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+#group-body { margin-top: 14px; overflow-wrap: anywhere; }
+#group-body h2 { font: 600 1.35rem/1.2 var(--serif); }
+.group-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; }
+.group-roster { margin: 0; padding: 0; border-radius: var(--radius); background: var(--paper); }
+.group-roster:empty { display: none; }
+.group-roster li { display: flex; justify-content: space-between; align-items: start; gap: 6px; padding: 10px 12px; font-size: .9rem; }
+.group-roster li + li { border-top: 1px solid var(--rule); }
+.group-roster p { margin-top: 4px; white-space: pre-wrap; }
+.group-roster .btn { flex: none; padding: 3px 6px; }
+.group-tools .textarea { min-height: 5em; }
+.is-busy .group-panel button { opacity: .5; }

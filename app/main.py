@@ -16,7 +16,7 @@ LLM transcribes it (app/agent/speech.py), so it works in every browser, includin
 those without the Web Speech API. The recording is checked before it costs a call.
 
 Pages are static HTML: each asks /api/me who is signed in and sends a stranger to
-/login. The API enforces access on its own, and every journey query is scoped to its owner.
+/login. The API enforces access on its own, and only organizers can change saved routes.
 
 Run locally:   uvicorn app.main:app --reload
 Run in Docker: docker compose up --build
@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -58,6 +58,9 @@ from app.auth import (
 )
 from app.config import settings
 from app.db import connect, create_schema
+from app.group_api import owned_group
+from app.group_api import router as group_router
+from app.groups import MAX_COMPANIONS
 from app.limits import BUDGET_SPENT, HOUR_S, Limits, SlidingWindow
 from app.llm import LLM, LLMError
 from app.models import AgentEvent, Emit, Stop
@@ -81,6 +84,7 @@ from app.store import (
     JourneyDetail,
     JourneySummary,
     MemoryOut,
+    SharedRoute,
     Store,
     UserOut,
     journey_view,
@@ -104,9 +108,7 @@ JOURNEY_NOT_FOUND = "Путешествие не найдено"
 DAY_NOT_FOUND = "В этом путешествии нет такого дня"
 JOURNEY_BUSY = "Путешествие уже перестраивается"
 TOO_MANY_ATTEMPTS = "Слишком много попыток, подождите несколько минут"
-DEMO_IS_SHARED = (
-    "Демо-аккаунт общий: в нём нельзя удалять и менять анкету. Заведите свой — это бесплатно"
-)
+DEMO_IS_SHARED = "Демо-аккаунт общий: создайте личный аккаунт для этого действия"
 EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 DEMO_PROFILE = Profile(
     home_city="Санкт-Петербург",
@@ -395,7 +397,7 @@ async def journeys(user: UserDep, store: StoreDep) -> list[JourneySummary]:
 
 
 @app.get("/api/journeys/{journey_id}")
-async def journey(journey_id: str, user: UserDep, store: StoreDep) -> JourneyDetail:
+async def journey(journey_id: str, user: UserDep, store: StoreDep) -> JourneyDetail | SharedRoute:
     detail = await store.get_journey(user.id, journey_id)
     if detail is None:
         raise HTTPException(status_code=404, detail=JOURNEY_NOT_FOUND)
@@ -546,10 +548,21 @@ class Outcome:
 Job = Callable[[LLM, Emit], Awaitable[Outcome]]
 
 
+class PlanningForm(PlanRequest):
+    group_id: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
+
+
 @app.post("/api/plan")
 async def plan(
-    req: PlanRequest, request: Request, user: UserDep, store: StoreDep
+    req: PlanningForm, request: Request, user: UserDep, store: StoreDep
 ) -> StreamingResponse:
+    draft_lock = f"group:{req.group_id}" if req.group_id else None
+    if req.group_id:
+        _refuse_on_shared_demo(user)
+        group = await owned_group(store, user.id, req.group_id)
+        if group.journey_id:
+            raise HTTPException(409, "В этой группе уже есть путешествие")
+        req._wishes = group.wishes
     profile, facts = await _traveller(store, user)
     # Refused here, not inside the stream: an empty form must not use up an hourly run.
     if not has_place(req, profile):
@@ -566,13 +579,27 @@ async def plan(
             clarifications=req.clarifications,
             cost_usd=llm.usage.cost_usd,
         )
-        await store.create_journey(user.id, journey, req.request, req.preferences, entry)
+        try:
+            await store.create_journey(
+                user.id, journey, req.request, req.preferences, entry, group_id=req.group_id
+            )
+        except LookupError as e:
+            raise PipelineError(str(e)) from e
         # A fact points at the day it was learned on; the request of a journey speaks
         # for all its days, so its facts point at the first.
         learned = await _remember(store, user, journey.learned, journey.days[0].id)
         return Outcome(journey, None, learned)
 
-    return _stream(job, request, user)
+    if draft_lock:
+        if draft_lock in busy_journeys:
+            raise HTTPException(409, "Группа уже строит маршрут")
+        busy_journeys.add(draft_lock)
+    try:
+        return _stream(job, request, user, journey_id=draft_lock)
+    except BaseException:
+        if draft_lock:
+            busy_journeys.discard(draft_lock)
+        raise
 
 
 @app.post("/api/journeys/{journey_id}/days/{index}/feedback")
@@ -598,6 +625,33 @@ async def journey_feedback(
     return await _feedback_response(journey_id, None, req, request, user, store)
 
 
+class GroupEdit(BaseModel):
+    # The organizer must have seen the wishes they send to the agent.
+    wishes: list[str] = Field(min_length=1, max_length=MAX_COMPANIONS)
+
+
+@app.post("/api/groups/{gid}/replan")
+async def replan_group(
+    gid: str, req: GroupEdit, request: Request, user: UserDep, store: StoreDep
+) -> StreamingResponse:
+    _refuse_on_shared_demo(user)
+    group = await owned_group(store, user.id, gid)
+    if not group.journey_id or group.wishes != req.wishes:
+        raise HTTPException(409, "Пожелания изменились. Обновите группу и проверьте их ещё раз.")
+    text = "Учти пожелания попутчиков, по возможности найди компромисс.\n" + "\n".join(
+        f"• {wish}" for wish in group.wishes
+    )
+    return await _feedback_response(
+        group.journey_id,
+        None,
+        JourneyFeedbackRequest(feedback=text),
+        request,
+        user,
+        store,
+        group_edit=True,
+    )
+
+
 async def _feedback_response(
     journey_id: str,
     index: int | None,
@@ -605,6 +659,8 @@ async def _feedback_response(
     request: Request,
     user: UserOut,
     store: Store,
+    *,
+    group_edit: bool = False,
 ) -> StreamingResponse:
     # Taken before the first await: a second request must not load the state this run
     # is about to replace and then overwrite its result. The run frees the journey when
@@ -620,6 +676,9 @@ async def _feedback_response(
             raise HTTPException(status_code=404, detail=JOURNEY_NOT_FOUND)
         if index is not None and not 0 <= index < len(journey.days):
             raise HTTPException(status_code=404, detail=DAY_NOT_FOUND)
+        if group_edit and len(journey.days) == 1:
+            index = 0
+            req = FeedbackRequest(feedback=req.feedback)
         day = journey.days[index if index is not None else 0]
         stops = day.plan.stops if day.plan else []
         # «Убрать» from a stale tab, for a stop an earlier run already removed: nothing
@@ -630,7 +689,8 @@ async def _feedback_response(
             and not any(stop.place.id in req.exclude_place_ids for stop in stops)
         ):
             raise HTTPException(status_code=409, detail="Этого места уже нет в маршруте")
-        profile, facts = await _traveller(store, user)
+        # A companion's words must not become facts about the organizer.
+        profile, facts = (None, None) if group_edit else await _traveller(store, user)
         text = _feedback_text(req, stops) if isinstance(req, FeedbackRequest) else req.feedback
 
         async def job(llm: LLM, emit: Emit) -> Outcome:
@@ -652,8 +712,12 @@ async def _feedback_response(
                 cost_usd=llm.usage.cost_usd,
             )
             await store.update_journey(user.id, updated, entry)
-            learned = await _remember(
-                store, user, updated.learned, updated.days[index if index is not None else 0].id
+            learned = (
+                []
+                if group_edit
+                else await _remember(
+                    store, user, updated.learned, updated.days[index if index is not None else 0].id
+                )
             )
             return Outcome(updated, reply, learned)
 
@@ -678,6 +742,13 @@ def _refuse_on_shared_demo(user: UserOut) -> None:
     restart resets its profile, memory and journeys (auth.seed_account)."""
     if _is_shared_demo(user):
         raise HTTPException(status_code=403, detail=DEMO_IS_SHARED)
+
+
+def _personal_account(user: UserDep) -> None:
+    _refuse_on_shared_demo(user)
+
+
+app.include_router(group_router, dependencies=[Depends(_personal_account)])
 
 
 async def _traveller(store: Store, user: UserOut) -> tuple[Profile, list[str] | None]:

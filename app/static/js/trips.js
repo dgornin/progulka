@@ -109,7 +109,8 @@ function journeyCard(journey) {
     h(
       "div",
       { class: "trip-body" },
-      h("p", { class: "trip-meta" }, journey.city),
+      h("p", { class: "trip-meta" }, journey.city,
+        journey.group_id && h("span", { class: "tag" }, journey.is_owner ? "Организатор" : "Попутчик")),
       h("h2", { class: "trip-title" }, h("a", { href: `/app/trips/${encodeURIComponent(journey.id)}` }, title)),
       h(
         "p",
@@ -133,7 +134,7 @@ function journeyCard(journey) {
       "footer",
       { class: "trip-foot" },
       h("span", { title: new Date(journey.updated_at).toLocaleString("ru-RU") }, `изменено ${ago(journey.updated_at)}`),
-      shared
+      shared || !journey.is_owner
         ? null
         : h(
             "button",
@@ -170,7 +171,8 @@ function showEmpty() {
 function render() {
   renderCount();
   if (journeys.length) list.replaceChildren(...journeys.map(journeyCard));
-  else showEmpty();
+  else if (document.getElementById("drafts").hidden) showEmpty();
+  else list.replaceChildren();
 }
 
 async function remove(journey, card) {
@@ -205,6 +207,49 @@ async function remove(journey, card) {
   toast("Путешествие удалено", "ok");
 }
 
+function groupPath(group) {
+  return group.journey_id ? `/app/trips/${encodeURIComponent(group.journey_id)}` : `/app/new?group=${group.id}`;
+}
+
+async function acceptInvite(user) {
+  if (!location.hash.startsWith("#join=")) return;
+  if (user.is_demo) {
+    toast("Для участия нужен личный аккаунт. Выйдите из демо и снова откройте ссылку.", "error");
+    return;
+  }
+  const body = { token: location.hash.slice(6) };
+  try {
+    const preview = await api("/api/groups/preview", { method: "POST", body });
+    const join = await confirmDialog({
+      title: `Планировать вместе · ${preview.title}`,
+      text: `${preview.organizer} приглашает вас в поездку. Участники увидят ваше имя и пожелание. Агент получит текст пожелания без имени.`,
+      confirmLabel: "Присоединиться", danger: false,
+    });
+    if (join) {
+      const { id } = await api("/api/groups/join", { method: "POST", body });
+      const group = await api(`/api/groups/${id}`);
+      location.replace(groupPath(group));
+      return;
+    }
+    history.replaceState(null, "", "/app/trips");
+  } catch (error) {
+    toast(error.message, "error");
+  }
+}
+
+async function showDrafts() {
+  const box = document.getElementById("drafts");
+  const groups = await api("/api/groups");
+  box.hidden = !groups.length;
+  box.replaceChildren(...groups.map((group) =>
+    h("a", { class: "card trip-draft", href: groupPath(group) },
+      h("span", { class: "eyebrow" }, "Собираем пожелания"),
+      h("strong", {}, group.title),
+      h("span", { class: "muted" }, group.is_owner ? "Вы организатор" : `Организатор · ${group.organizer}`),
+      h("span", { "aria-hidden": "true" }, "→"),
+    )));
+}
+
 async function load() {
   list.setAttribute("aria-busy", "true");
   try {
@@ -224,6 +269,8 @@ try {
   const user = await requireUser();
   shared = user.is_demo;
   renderNav(user, "trips");
+  await acceptInvite(user);
+  if (!shared) await showDrafts().catch((error) => toast(error.message, "error"));
   await load();
 } catch (error) {
   list.replaceChildren(h("div", { class: "alert is-error" }, error.message));
