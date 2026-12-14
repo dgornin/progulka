@@ -14,6 +14,8 @@ from typing import Any
 
 import httpx
 import pytest
+from langchain.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
 from openai import AsyncOpenAI
 
 from app.agent import tools, writer
@@ -21,9 +23,9 @@ from app.agent.brief import parse_brief
 from app.agent.prompts import BUDGET_WARNING, NUDGE
 from app.agent.replanner import interpret_feedback
 from app.agent.researcher import research
-from app.agent.tools import ResearchState, ToolOutcome, execute, tool_schemas
+from app.agent.tools import ResearchState, ToolOutcome, invoke_tool, research_tools, tool_schemas
 from app.agent.writer import write_texts
-from app.llm import LLM, ChatTurn, LLMError, ToolCall
+from app.llm import LLM, LLMError, ToolCall, assistant_message, wire_messages
 from app.models import AgentEvent, GeoPoint, Interest, Place, Plan, Stop, TripBrief
 from app.sources import osm, wikipedia, wikivoyage
 from app.sources.http import SourceError
@@ -102,7 +104,17 @@ def sources(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
     return calls
 
 
-class FakeLLM:
+class ScriptedChat:
+    """Snapshot the same provider messages as the real model, including tool call ids."""
+
+    def bind_tools(self, tools, **kwargs):
+        async def respond(messages):
+            return await self.chat(wire_messages(messages), tools=tools, **kwargs)
+
+        return RunnableLambda(respond)
+
+
+class FakeLLM(ScriptedChat):
     """Replays scripted replies (an exception is raised instead of returned) and keeps
     a snapshot of every conversation it was sent. Structured replies come in call order,
     or by schema name for calls that run at the same time."""
@@ -113,7 +125,7 @@ class FakeLLM:
         self.seen: list[list[dict[str, Any]]] = []
 
     async def chat(self, messages, tools=None, **_):
-        self.seen.append(json.loads(json.dumps(messages)))  # the loop keeps appending to it
+        self.seen.append(messages)
         return self._next(self.turns)
 
     async def structured(self, messages, schema, **_):
@@ -138,18 +150,8 @@ def call(name: str, **args: Any) -> ToolCall:
     return ToolCall(id=f"call_{next(_call_ids)}", name=name, arguments=json.dumps(args))
 
 
-def turn(*calls: ToolCall, content: str | None = None) -> ChatTurn:
-    message: dict[str, Any] = {"role": "assistant", "content": content or ""}
-    if calls:
-        message["tool_calls"] = [
-            {
-                "id": c.id,
-                "type": "function",
-                "function": {"name": c.name, "arguments": c.arguments},
-            }
-            for c in calls
-        ]
-    return ChatTurn(content=content, tool_calls=list(calls), message=message)
+def turn(*calls: ToolCall, content: str | None = None) -> AIMessage:
+    return assistant_message(content, list(calls))
 
 
 def shortlist_call(place: Place, interests: list[str] = ()) -> ToolCall:
@@ -195,6 +197,10 @@ SHORTLIST_ARGS = {"score": 0.9, "interests": [], "reason": "подходит"}
 class Recorder(list[AgentEvent]):
     async def __call__(self, event: AgentEvent) -> None:
         self.append(event)
+
+
+async def execute(state: ResearchState, name: str, arguments: str) -> ToolOutcome:
+    return await invoke_tool(research_tools(state), ToolCall("test", name, arguments))
 
 
 async def run_tool(state: ResearchState, name: str, **args: Any) -> ToolOutcome:
@@ -586,7 +592,7 @@ async def test_loop_nudges_once_then_stops_without_tool_calls() -> None:
 
 
 async def test_loop_stops_on_the_time_budget() -> None:
-    class SlowLLM:
+    class SlowLLM(ScriptedChat):
         async def chat(self, messages, tools=None, **_):
             await asyncio.sleep(5)
 
@@ -761,7 +767,7 @@ async def test_provider_error_passes_on_only_the_providers_message() -> None:
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
     )
     with pytest.raises(LLMError) as error:
-        await LLM(client=client, model="test").chat([{"role": "user", "content": "hi"}])
+        await LLM(client=client, model="test").ainvoke([{"role": "user", "content": "hi"}])
     assert (str(error.value), error.value.status) == ("No auth credentials found", 401)
 
 
@@ -769,11 +775,11 @@ async def test_answers_are_recorded_and_replayed_only_with_replay_on(tmp_path) -
     sent: list[dict[str, Any]] = []
     hi = [{"role": "user", "content": "hi"}]
 
-    await LLM(client=provider(sent), model="test", cache_dir=tmp_path).chat(hi)
+    await LLM(client=provider(sent), model="test", cache_dir=tmp_path).ainvoke(hi)
     assert not list(tmp_path.iterdir())  # replay off: no visitor's words kept on disk
 
     replaying = LLM(client=provider(sent), model="test", cache_dir=tmp_path, replay=True)
-    first, second = await replaying.chat(hi), await replaying.chat(hi)
+    first, second = await replaying.ainvoke(hi), await replaying.ainvoke(hi)
 
     assert first.content == second.content and len(sent) == 2
     assert (replaying.usage.calls, replaying.usage.cached_calls) == (1, 1)
@@ -794,7 +800,7 @@ async def test_a_short_call_has_its_own_timeout_and_the_same_replay_key(
     monkeypatch.setattr(llm.client.chat.completions, "create", spy)
     hi = [{"role": "user", "content": "hi"}]
 
-    await llm.chat(hi, timeout=25)
-    await llm.chat(hi)  # the same request with the client's own timeout: replayed
+    await llm.ainvoke(hi, timeout=25)
+    await llm.ainvoke(hi)  # the same request with the client's own timeout: replayed
 
     assert timeouts == [25] and llm.usage.cached_calls == 1

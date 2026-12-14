@@ -621,13 +621,13 @@ async def run_harness(
     base: LLM, model: str, query: dict, brief: TripBrief, start: GeoPoint, reasoning: str
 ) -> tuple[Metrics, list[str], str, list[dict]]:
     """A chat answer with web search, copied into the baseline's JSON and checked by the
-    baseline's code; the answer is returned too, to be read. LLM.chat returns the parsed
+    baseline's code; the answer is returned too, to be read. LLM.ainvoke returns the parsed
     turn only, and the searches and the citations are in the raw answer, so the call goes
     through the wrapper's retries and counters directly. Usage and seconds are the chat
     answer's, what a traveller pays and waits for; the copy into JSON is the eval's own
     work, done by the agent's model, and not counted."""
     llm = base.for_run()
-    # LLM.chat's extensions: reasoning and cost accounting. "default" sends no setting: the
+    # LLM.ainvoke's extensions: reasoning and cost accounting. "default" sends no setting: the
     # model as its chat app runs it. Given the search tool, Haiku then spent 7.6k reasoning
     # tokens on one walk, and Sonnet 5.5, which cannot turn reasoning off, searched only when
     # left to think as it does by default: at the "low" effort it answered from memory.
