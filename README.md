@@ -362,7 +362,7 @@ docker compose up --build
 | Variable | `DEPLOY_PATH` | Абсолютный путь к корню клона на сервере |
 | Variable | `DEPLOY_PORT` | Необязательно, SSH-порт, по умолчанию 22 |
 
-После слияния в `main` откройте **Actions → Deploy DeepSeek → Run workflow** и выберите
+После слияния в `main` откройте **Actions → Deploy to Production → Run workflow** и выберите
 `main`. [Ручной запуск](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
 не выполняется на push или PR. Проверки CI используют фиктивный ключ.
 
