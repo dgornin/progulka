@@ -138,8 +138,8 @@ class Interviews:
                 timer = asyncio.get_running_loop().call_later(900, self._expire, handle)
                 self.pending[handle] = (uid, thread, timer)
                 paused = True
-                return {"handle": handle, **pauses[0].value}
-            return {"clarifications": result["answers"]}
+                return {"trace_id": thread, "handle": handle, **pauses[0].value}
+            return {"trace_id": thread, "clarifications": result["answers"]}
         finally:
             if not paused:
                 self.checkpoints.delete_thread(thread)

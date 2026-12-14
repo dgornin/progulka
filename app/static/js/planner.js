@@ -1831,9 +1831,10 @@ ui.composer.addEventListener("submit", async (e) => {
   if ($("#clarify").checked) {
     ui.build.disabled = true;
     try {
-      const answers = await clarify(payload, needsCity);
-      if (answers === null) return;
-      body.clarifications = payload.clarifications = answers;
+      const interview = await clarify(payload, needsCity);
+      if (interview === null) return;
+      payload.trace_id = interview.trace_id;
+      body.clarifications = payload.clarifications = interview.clarifications;
     } catch (error) {
       showRequestError(error.message);
       return;

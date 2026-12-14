@@ -48,7 +48,7 @@ export async function clarify(plan, needsCity) {
       const request = api("/api/clarify", { method: "POST", body: payload });
       const step = await Promise.race([request, closed]);
       if (!dialog.open || !step) return null;
-      if (!step.question) return step.clarifications;
+      if (!step.question) return step;
       const answer = await Promise.race([ask(dialog, step, !needsCity || step.number > 1), closed]);
       if (answer === null) return null;
       payload = { handle: step.handle, answer };
