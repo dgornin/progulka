@@ -1299,3 +1299,14 @@ button.pick-day { min-height: 36px; padding: 5px 13px; font-size: 0.9rem; }
 
 /* the memory toast links to the profile */
 .toast a { color: #fff; font-weight: 600; }
+
+/* Optional questions before the route search */
+.interview form { display: grid; gap: 14px; min-width: 0; overflow-wrap: anywhere; }
+.interview .chip { text-align: left; white-space: normal; height: auto; padding: 8px 12px; }
+.interview .dialog-actions { margin-top: 2px; flex-wrap: wrap; }
+.interview .btn-ghost { margin-right: auto; }
+.interview > .btn { margin-top: 12px; }
+.interview-toggle { font-size: .92rem; }
+.interview-toggle .field-hint { display: block; margin-top: 3px; font-weight: 400; }
+.recap-answer { border-left: 2px solid var(--route); padding-left: 10px; overflow-wrap: anywhere; font-size: .9rem; }
+.recap-answer span { display: block; color: var(--muted); font-size: .83rem; }

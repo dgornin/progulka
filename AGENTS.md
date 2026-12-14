@@ -14,6 +14,7 @@ FastAPI + SQLite, vanilla JS UI; README.md has the why.
   brief merging (code, not LLM), questionnaire, domain models.
 - `app/agent/`: every step where the LLM works (brief, outline, researcher + tools, trip
   planner, writer, replanner, memory, speech); all system prompts are in `prompts.py`.
+  `clarify.py` pauses a separate LangGraph interview before planning, using in-memory checkpoints.
   `graph.py` is the shared LangGraph loop for the researcher and the trip planner.
   `planner.py` is the synthesizer of a trip of several days; whenever it does not finish,
   `pipeline.py` assembles the days by code, which is also all that runs with

@@ -34,6 +34,7 @@
 
 import { ApiError, api, requireUser, streamEvents } from "./api.js";
 import { RangeCalendar, addDays, daysInRange, rangeLabel, rangeText, shortDay } from "./calendar.js";
+import { clarify } from "./clarify.js";
 import { renderNav } from "./nav.js";
 import { createRouteMap, dayColor } from "./planner-map.js";
 import { TimeRange, clock as minutesClock, minutesOf, spanText, wireTime } from "./time-range.js";
@@ -1430,7 +1431,7 @@ function openJourney({ journey, history: runs, request, preferences }) {
   const { brief } = journey.days[0].plan;
   const fields = request ? {} : { city: journey.city };
   Object.assign(fields, { start_time: clock(brief.start_time), end_time: clock(brief.end_time) });
-  state.submitted = { request, fields, preferences };
+  state.submitted = { request, fields, preferences, clarifications: runs[0]?.clarifications };
   fillComposer(state.submitted);
   foldComposer();
   const total = sum(runs, (entry) => entry.cost_usd ?? 0);
@@ -1715,6 +1716,10 @@ function settingsChips({ fields, preferences: prefs }) {
 function foldComposer() {
   if (!state.submitted) return;
   const chips = settingsChips(state.submitted);
+  const { request, clarifications = [] } = state.submitted;
+  const recap = clarifications.map(({ question, answer }) =>
+    h("p", { class: "recap-answer" }, h("span", {}, question), answer));
+  if (request || !recap.length) recap.unshift(h("q", { class: "recap-text" }, request || NO_REQUEST_TEXT));
   ui.recap.replaceChildren(
     h(
       "div",
@@ -1722,7 +1727,7 @@ function foldComposer() {
       h("span", { class: "recap-label" }, "Запрос"),
       h("button", { class: "btn btn-ghost btn-sm", type: "button", "data-run-lock": "", disabled: state.busy, onclick: unfoldComposer }, "Изменить"),
     ),
-    h("q", { class: "recap-text" }, state.submitted.request || NO_REQUEST_TEXT),
+    ...recap,
     h("div", { class: "chips recap-chips", hidden: !chips.length }, chips),
   );
   ui.recap.hidden = false;
@@ -1799,7 +1804,7 @@ const submitOnCmdEnter = (form) => (e) => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) form.requestSubmit();
 };
 
-ui.composer.addEventListener("submit", (e) => {
+ui.composer.addEventListener("submit", async (e) => {
   e.preventDefault();
   if (ui.build.disabled) return; // still starting, or a run is in progress
   if (dictating(dictation.get(ui.request))) {
@@ -1807,17 +1812,31 @@ ui.composer.addEventListener("submit", (e) => {
     return;
   }
   const body = readComposer();
-  // The server needs a city from somewhere: the text, the form or the profile.
-  if (!body.request && !body.fields.city && !state.profile?.home_city) {
+  showRequestError("");
+  // Empty fields stay unset so the request and profile can supply defaults.
+  const payload = { request: body.request, ...body.fields, preferences: body.preferences };
+  const needsCity = !body.request && !body.fields.city && !state.profile?.home_city;
+  if ($("#clarify").checked) {
+    ui.build.disabled = true;
+    try {
+      const answers = await clarify(payload, needsCity);
+      if (answers === null) return;
+      body.clarifications = payload.clarifications = answers;
+    } catch (error) {
+      showRequestError(error.message);
+      return;
+    } finally {
+      ui.build.disabled = false;
+    }
+  }
+  if (needsCity && !body.clarifications?.length) {
     showRequestError("Расскажите о поездке или укажите город.");
     ui.request.focus();
     return;
   }
-  showRequestError("");
   state.submitted = body;
-  // Empty fields, unpicked dates and an untouched time slider are not sent: the agent
-  // takes them from the text, then the profile (see readComposer).
-  run("/api/plan", { request: body.request, ...body.fields, preferences: body.preferences }, "plan", body.request || NO_REQUEST_TEXT);
+  const title = body.request || body.clarifications?.map((pair) => pair.answer).join(" · ");
+  run("/api/plan", payload, "plan", title || NO_REQUEST_TEXT);
 });
 ui.request.addEventListener("keydown", submitOnCmdEnter(ui.composer));
 ui.request.addEventListener("input", () => showRequestError(""));
