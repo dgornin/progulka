@@ -34,6 +34,7 @@ from app.db import (
     FACT_COLUMN_CHARS,
     AgentTrace,
     AuthSession,
+    ConfiguredAdmin,
     MemoryFact,
     PlanningGroup,
     User,
@@ -137,7 +138,7 @@ class AdminUser(BaseModel):
     email: str
     name: str
     is_admin: bool
-    created_at: datetime
+    created_at: datetime | None = None
     journeys: int
     days: int  # the days of those journeys: one route each
     cost_usd: float
@@ -239,14 +240,24 @@ class Store:
                 row.password_hash = password_hash
                 await s.execute(delete(AuthSession).where(AuthSession.user_id == user_id))
 
-    async def revoke_admins(self, keep: str | None) -> None:
-        """Admin rights belong to the configured admin account alone: when ADMIN_EMAIL
-        changes or is removed, the old account loses them at the next start."""
-        query = update(User).where(User.is_admin).values(is_admin=False)
-        if keep:
-            query = query.where(User.email != _email(keep))
+    async def sync_configured_admin(self, email: str | None) -> None:
+        """Track the seeded account by ID. Existing untracked grants are manual,
+        so changing or disabling ADMIN_EMAIL must never revoke them in bulk."""
         async with self._db.begin() as s:
-            await s.execute(query)
+            current = None
+            if email:
+                account = select(User.id).where(User.email == _email(email), User.is_admin)
+                current = (await s.execute(account)).scalar_one()
+            previous = await s.scalar(select(ConfiguredAdmin))
+            if previous is not None:
+                if previous.user_id == current:
+                    return
+                await s.execute(
+                    update(User).where(User.id == previous.user_id).values(is_admin=False)
+                )
+                await s.delete(previous)
+            if current is not None:
+                s.add(ConfiguredAdmin(user_id=current))
 
     async def create_session(self, user_id: int, token_hash: str, expires_at: datetime) -> None:
         async with self._db.begin() as s:
@@ -588,7 +599,7 @@ class Store:
                     email=user.email,
                     name=user.name,
                     is_admin=user.is_admin,
-                    created_at=user.created_at,
+                    created_at=None if user.is_admin else user.created_at,
                     journeys=n_journeys,
                     days=n_days,
                     cost_usd=round(cost, 5),
