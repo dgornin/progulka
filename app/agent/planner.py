@@ -62,36 +62,34 @@ this agent existed, and the trip is planned all the same.
 
 Cost: one LLM call a step, usually three to five (assign and check every day, fix one or
 two days, finish), each with the pool and the checks so far in its context. A check is
-code plus one OSRM request; the calls of a turn run one after another (_run_tools).
+code plus one OSRM request; the calls of a turn run one after another (graph.py).
 """
 
-import asyncio
 import json
 import logging
-from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from math import ceil
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
+from app.agent.graph import AgentRun, StopReason
 from app.agent.prompts import PLANNER, PLANNER_BUDGET_WARNING, PLANNER_NUDGE
-from app.agent.researcher import REPEAT_ERROR, StopReason, language_rule, parsed_arguments
+from app.agent.researcher import language_rule
 from app.agent.tools import (
     FINISH_ATTEMPTS,
     ToolOutcome,
     ToolRejected,
-    error_outcome,
-    invalid_arguments,
+    bind_tool,
     min_candidates,
     same_place,
-    tool_parameters,
+    tool_schema,
 )
-from app.llm import LLM, LLMError, ToolCall
+from app.llm import LLM, LLMError
 from app.models import (
-    AgentEvent,
     Candidate,
     DayOutline,
     Emit,
@@ -318,59 +316,22 @@ async def plan_days(
 ) -> PlannerResult:
     """The budgets are the caller's (app/pipeline.py). The events carry no day: the
     planner works on the whole trip; they are marked agent="planner" instead."""
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": PLANNER + language_rule(trip.brief.language)},
-        {"role": "user", "content": _task(trip, max_steps)},
-    ]
-    schemas = planner_tool_schemas()
-    calls_seen: Counter[tuple[str, str, str]] = Counter()
-    steps = 0
-    idle_replies = 0
-    stop_reason: StopReason = "max_steps"
+    run = AgentRun(
+        model=llm.bind_tools(planner_tool_schemas(), max_tokens=4000),
+        tools={
+            name: bind_tool(name, model, partial(handler, trip, check))
+            for name, (model, handler) in _TOOLS.items()
+        },
+        emit=emit,
+        max_steps=max_steps,
+        nudge=PLANNER_NUDGE,
+        warning=PLANNER_BUDGET_WARNING,
+        plan_key=lambda: json.dumps(trip.assignment, sort_keys=True),
+    )
     try:
-        async with asyncio.timeout(time_budget_s):  # covers LLM calls and checks alike
-            while steps < max_steps:
-                steps += 1
-                # Room for an assign_day and a check_day per day in one turn.
-                turn = await llm.chat(messages, tools=schemas, max_tokens=4000)
-                messages.append(turn.message)
-                if turn.content and turn.content.strip():
-                    await emit(_event("thought", text=turn.content.strip()))
-
-                if not turn.tool_calls:
-                    idle_replies += 1
-                    if idle_replies == 2:
-                        stop_reason = "no_tool_calls"
-                        break
-                    messages.append({"role": "user", "content": PLANNER_NUDGE})
-                    continue
-                idle_replies = 0
-
-                plan_now = json.dumps(trip.assignment, sort_keys=True)
-                seen_counts = [_count_call(calls_seen, call, plan_now) for call in turn.tool_calls]
-                # A third repeat ends the run, but not before a finish_plan of the same turn
-                # runs: the repeats are often the checks it re-asks for, and its
-                # FINISH_ATTEMPTS-th call is accepted.
-                repeating = max(seen_counts) >= 3
-                if repeating and all(call.name != "finish_plan" for call in turn.tool_calls):
-                    stop_reason = "repeated_action"
-                    break
-                repeated = [count >= 2 for count in seen_counts]
-                outcomes = await _run_tools(trip, check, turn.tool_calls, repeated, emit)
-                messages.extend(
-                    {"role": "tool", "tool_call_id": call.id, "content": outcome.content}
-                    for call, outcome in zip(turn.tool_calls, outcomes, strict=True)
-                )
-                if any(outcome.finished for outcome in outcomes):
-                    stop_reason = "finished"
-                    break
-                if repeating:
-                    stop_reason = "repeated_action"
-                    break
-                if steps == max_steps - 2:
-                    messages.append({"role": "user", "content": PLANNER_BUDGET_WARNING})
-    except TimeoutError:
-        stop_reason = "time_budget"
+        stop_reason = await run.run(
+            PLANNER + language_rule(trip.brief.language), _task(trip, max_steps), time_budget_s
+        )
     except LLMError as e:
         log.warning("trip planner: LLM failed: %s", e)
         stop_reason = "llm_error"
@@ -385,13 +346,13 @@ async def plan_days(
         logging.INFO if accepted else logging.WARNING,
         "trip planner stopped: %s after %d steps, places per day %s",
         logged,
-        steps,
+        run.steps,
         [len(trip.assignment.get(i, [])) for i in range(len(trip.days))],
     )
     if not accepted:
-        return PlannerResult(None, stop_reason, steps)
+        return PlannerResult(None, stop_reason, run.steps)
     selections = [trip.selection(i) for i in range(len(trip.days))]
-    return PlannerResult(selections, stop_reason, steps, trip.summary)
+    return PlannerResult(selections, stop_reason, run.steps, trip.summary)
 
 
 class AssignDay(BaseModel):
@@ -432,32 +393,7 @@ Handler = Callable[[TripPlan, Check, Any], Awaitable[ToolOutcome]]
 
 def planner_tool_schemas() -> list[dict[str, Any]]:
     """OpenAI "tools" list of the trip planner."""
-    schemas = []
-    for name, (args_model, _) in _TOOLS.items():
-        description, parameters = tool_parameters(args_model)
-        schemas.append(
-            {
-                "type": "function",
-                "function": {"name": name, "description": description, "parameters": parameters},
-            }
-        )
-    return schemas
-
-
-async def _execute(trip: TripPlan, check: Check, name: str, arguments: str) -> ToolOutcome:
-    """Bad arguments and refused calls come back as errors the model can act on; any other
-    exception ends the run (see the module docstring)."""
-    if name not in _TOOLS:
-        return error_outcome(f"unknown tool '{name}'; available: {', '.join(_TOOLS)}")
-    args_model, handler = _TOOLS[name]
-    try:
-        args = args_model.model_validate_json(arguments or "{}")
-    except ValidationError as e:
-        return invalid_arguments(name, e)
-    try:
-        return await handler(trip, check, args)
-    except ToolRejected as e:
-        return error_outcome(str(e))
+    return [tool_schema(name, model) for name, (model, _) in _TOOLS.items()]
 
 
 async def _assign_day(trip: TripPlan, check: Check, args: AssignDay) -> ToolOutcome:
@@ -601,61 +537,6 @@ _TOOLS: dict[str, tuple[type[BaseModel], Handler]] = {
     "check_day": (CheckDay, _check_day),
     "finish_plan": (FinishPlan, _finish_plan),
 }
-
-
-async def _run_tools(
-    trip: TripPlan, check: Check, calls: list[ToolCall], repeated: list[bool], emit: Emit
-) -> list[ToolOutcome]:
-    """Run one turn's tool calls one after another in the order the model made them,
-    finish_plan last (it judges the turn's checks); report them to the UI in call order.
-
-    Not at once: every check routes its day through OSRM, and the router's timeout also
-    covers the wait for the host's lock (app/sources/http.py), so the checks of a turn
-    would queue into it, and one that timed out would mark the server down for every
-    trip for minutes (app/planning/routing.py). In order, a check's answer depends on the
-    calls before it only, not on whether its route came from the cache: a rehearsed run
-    replays (LLM_REPLAY). An exception ends the run (see the module docstring).
-    """
-    for call in calls:
-        await emit(
-            _event("tool_call", id=call.id, name=call.name, args=parsed_arguments(call.arguments))
-        )
-    outcomes: dict[int, ToolOutcome] = {}
-    for i in sorted(range(len(calls)), key=lambda i: calls[i].name == "finish_plan"):
-        call = calls[i]
-        outcomes[i] = (
-            error_outcome(REPEAT_ERROR)
-            if repeated[i]
-            else await _execute(trip, check, call.name, call.arguments)
-        )
-
-    ordered = [outcomes[i] for i in range(len(calls))]
-    for call, outcome in zip(calls, ordered, strict=True):
-        await emit(
-            _event(
-                "tool_result",
-                id=call.id,
-                name=call.name,
-                args=parsed_arguments(call.arguments),
-                summary=outcome.summary,
-                count=outcome.count,
-                error=outcome.error,
-            )
-        )
-    return ordered
-
-
-def _count_call(calls_seen: Counter[tuple[str, str, str]], call: ToolCall, plan_now: str) -> int:
-    """How many times this exact call has been made on the plan as it is now, this one
-    included: checking a day again after changing it is progress, not a repeat."""
-    # finish_plan is exempt: its answer depends on the checks, and FINISH_ATTEMPTS bounds it.
-    if call.name == "finish_plan":
-        return 1
-    args = parsed_arguments(call.arguments)
-    normalized = json.dumps(args, sort_keys=True) if isinstance(args, dict) else args.strip()
-    key = (call.name, normalized, plan_now)
-    calls_seen[key] += 1
-    return calls_seen[key]
 
 
 def _day_index(trip: TripPlan, number: int) -> int:
@@ -808,10 +689,6 @@ def _minutes_left(plan: Plan, brief: TripBrief) -> int:
 
 def _km(start: GeoPoint, place: Place) -> float:
     return round(haversine_m(start.lat, start.lon, place.lat, place.lon) / 1000, 1)
-
-
-def _event(kind: str, **data: Any) -> AgentEvent:
-    return AgentEvent(type=kind, data={**data, "agent": "planner"})
 
 
 def _json(payload: Any) -> str:

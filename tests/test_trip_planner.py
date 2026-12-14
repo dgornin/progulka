@@ -10,9 +10,9 @@ from datetime import date, datetime, time, timedelta
 import pytest
 
 from app.agent import planner
+from app.agent.graph import REPEAT_ERROR
 from app.agent.planner import TripDay, TripPlan, plan_days, pool_trip
 from app.agent.prompts import PLANNER_NUDGE
-from app.agent.researcher import REPEAT_ERROR
 from app.agent.tools import min_candidates
 from app.llm import LLMError
 from app.models import (

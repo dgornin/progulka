@@ -45,11 +45,14 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import time
+from functools import partial
 from math import ceil
 from typing import Annotated, Any, Literal
 
+from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from app.llm import ToolCall
 from app.models import MUST_HAVE_WEIGHT, Candidate, GeoPoint, Place, TripBrief, clip
 from app.planning.geo import haversine_m
 from app.planning.validator import names_place
@@ -204,29 +207,53 @@ Handler = Callable[[ResearchState, Any], Awaitable[ToolOutcome]]
 
 
 def tool_schemas() -> list[dict[str, Any]]:
-    """OpenAI "tools" list; built per call so the category enum follows osm.CATEGORIES."""
-    schemas = []
-    for name, (args_model, _) in _TOOLS.items():
-        description, parameters = tool_parameters(args_model)
-        if args_model is SearchOsm:
-            parameters["properties"]["categories"]["items"]["enum"] = list(osm.CATEGORIES)
-        schemas.append(
-            {
-                "type": "function",
-                "function": {"name": name, "description": description, "parameters": parameters},
-            }
-        )
-    return schemas
+    """Also exposed by /api/tools; rebuild so the enum follows osm.CATEGORIES."""
+    return [tool_schema(name, model) for name, (model, _) in _TOOLS.items()]
 
 
-async def execute(state: ResearchState, name: str, arguments: str) -> ToolOutcome:
-    if name not in _TOOLS:
-        return error_outcome(f"unknown tool '{name}'; available: {', '.join(_TOOLS)}")
-    args_model, handler = _TOOLS[name]
+def research_tools(state: ResearchState) -> dict[str, StructuredTool]:
+    return {
+        name: bind_tool(name, model, partial(_research, state, name, handler))
+        for name, (model, handler) in _TOOLS.items()
+    }
+
+
+def bind_tool(
+    name: str, model: type[BaseModel], handler: Callable[[Any], Awaitable[ToolOutcome]]
+) -> StructuredTool:
+    """Bind the day's state or trip checker outside the model-visible parameters."""
+
+    async def invoke(**values: Any) -> ToolOutcome:
+        # StructuredTool has already applied the field validators, including clipping.
+        return await handler(model.model_construct(**values))
+
+    return StructuredTool(
+        name=name, description=" ".join(model.__doc__.split()), args_schema=model, coroutine=invoke
+    )
+
+
+async def invoke_tool(tools: dict[str, StructuredTool], call: ToolCall) -> ToolOutcome:
+    tool = tools.get(call.name)
+    if tool is None:
+        return error_outcome(f"unknown tool '{call.name}'; available: {', '.join(tools)}")
+    args = call.args
     try:
-        args = args_model.model_validate_json(arguments or "{}")
+        if isinstance(args, str):
+            # A truncated call or a non-object: report the original JSON error.
+            args = tool.get_input_schema().model_validate_json(args).model_dump()
+        return await tool.arun(args)
     except ValidationError as e:
-        return invalid_arguments(name, e)
+        # A broken check must still abort the planner, not masquerade as bad input.
+        if e.title != tool.get_input_schema().__name__:
+            raise
+        return invalid_arguments(call.name, e)
+    except ToolRejected as e:
+        return error_outcome(str(e))
+
+
+async def _research(
+    state: ResearchState, name: str, handler: Handler, args: BaseModel
+) -> ToolOutcome:
     try:
         async with asyncio.timeout(TOOL_TIMEOUT_S):
             return await handler(state, args)
@@ -421,7 +448,7 @@ _TOOLS: dict[str, tuple[type[BaseModel], Handler]] = {
 }
 
 
-def tool_parameters(args_model: type[BaseModel]) -> tuple[str, dict[str, Any]]:
+def tool_schema(name: str, args_model: type[BaseModel]) -> dict[str, Any]:
     """Tool description and parameters schema, without pydantic's noise.
 
     Optional fields are advertised as plain optional types instead of
@@ -437,7 +464,12 @@ def tool_parameters(args_model: type[BaseModel]) -> tuple[str, dict[str, Any]]:
             prop.update(next(v for v in variants if v.get("type") != "null"))
         if "default" in prop and prop["default"] is None:
             del prop["default"]
-    return description, schema
+    if args_model is SearchOsm:
+        schema["properties"]["categories"]["items"]["enum"] = list(osm.CATEGORIES)
+    return {
+        "type": "function",
+        "function": {"name": name, "description": description, "parameters": schema},
+    }
 
 
 @dataclass

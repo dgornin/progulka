@@ -1,20 +1,9 @@
-"""Thin wrapper over an OpenAI-compatible chat API (OpenRouter by default).
+"""Async LangChain chat model for OpenRouter's OpenAI-compatible endpoint.
 
-Three jobs, all of them things a framework would hide from you:
-- `chat`: one call with optional tools; retries on rate limits and on OpenRouter's
-  "200 with an error body" quirk; counts tokens, calls and cost for the run. A
-  message may carry content parts (audio for app/agent/speech.py), and one call may
-  go to another model than the configured one: the counters stay with the run. The
-  SDK's own retries are off: retries inside retries multiplied the wait on a hung
-  provider, so this is the only layer and one call waits at most MAX_ATTEMPTS
-  request timeouts plus the backoff.
-- `structured`: ask for JSON matching a pydantic model, validate it, and on a
-  validation error send the errors back and ask again (bounded retries).
-- a replay cache: with LLM_REPLAY=1 every response is stored on disk under a hash of
-  the request, and an identical request is answered from disk. That makes a demo
-  rehearsed with it on reproducible even when the provider is rate-limited. With it
-  off nothing is stored: a public server keeps no visitor's words it would never
-  replay. Transcription is never cached: a recording is never byte-identical twice.
+Keep the provider transport here: the demo replays exact requests and raw responses,
+including tool argument strings. OpenRouter reports the price in usage.cost and may
+send errors under HTTP 200. Only this layer retries provider failures. A recording
+never goes to disk, even in replay mode.
 """
 
 import asyncio
@@ -22,12 +11,22 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, TypeVar
 
+from langchain.chat_models import BaseChatModel
+from langchain.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, convert_to_openai_messages
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.runnables import Runnable
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings
 
@@ -51,20 +50,60 @@ class LLMError(RuntimeError):
         self.status = status
 
 
-@dataclass
+@dataclass(frozen=True)
 class ToolCall:
     id: str
     name: str
     arguments: str  # raw JSON string as the model produced it; parsing is the caller's job
 
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {"name": self.name, "arguments": self.arguments},
+        }
 
-@dataclass
-class ChatTurn:
-    content: str | None
-    tool_calls: list[ToolCall]
-    # The assistant message exactly as it must be appended to the history, so the
-    # next call can answer each tool_call_id with a role="tool" message.
-    message: dict[str, Any]
+    @cached_property
+    def args(self) -> dict[str, Any] | str:
+        # Keep malformed calls in the batch so the model can correct them next turn.
+        try:
+            value = json.loads(self.arguments)
+        except json.JSONDecodeError:
+            return self.arguments
+        return value if isinstance(value, dict) else self.arguments
+
+
+def assistant_message(content: str | None, calls: list[ToolCall]) -> AIMessage:
+    valid, invalid = [], []
+    for call in calls:
+        args = call.args
+        target = valid if isinstance(args, dict) else invalid
+        target.append({"id": call.id, "name": call.name, "args": args})
+    # LangChain splits invalid calls out. Preserve the original order and whitespace
+    # for the planner, tool replies and previously recorded replay keys.
+    return AIMessage(
+        content=content or "",
+        tool_calls=valid,
+        invalid_tool_calls=invalid,
+        additional_kwargs={"tool_calls": [c.as_dict() for c in calls]} if calls else {},
+    )
+
+
+def wire_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
+    result = convert_to_openai_messages(messages)
+    for message, item in zip(messages, result, strict=True):
+        if isinstance(message, AIMessage) and (raw := message.additional_kwargs.get("tool_calls")):
+            item["tool_calls"] = raw
+    return result
+
+
+def ordered_calls(message: AIMessage) -> list[ToolCall]:
+    if "tool_calls" in message.additional_kwargs:
+        return _parse_calls(message.additional_kwargs)
+    # Native LangChain replies may carry parsed calls only.
+    return [
+        ToolCall(call["id"], call["name"], json.dumps(call["args"])) for call in message.tool_calls
+    ]
 
 
 @dataclass
@@ -85,15 +124,32 @@ class Usage:
         }
 
 
-@dataclass
-class LLM:
-    client: AsyncOpenAI
+class LLM(BaseChatModel):
+    # Exclude the SDK client from graph serialization and traces.
+    client: AsyncOpenAI | None = Field(exclude=True, repr=False)
     model: str
     temperature: float = 0.2
     reasoning: str = "off"
     cache_dir: Path | None = None
     replay: bool = False
-    usage: Usage = field(default_factory=Usage)
+    usage: Usage = Field(default_factory=Usage)
+    cache: bool = False  # only the explicit, per-request replay policy may cache responses
+
+    @property
+    def _llm_type(self) -> str:
+        return "progulka-openrouter"
+
+    def _generate(self, *args: Any, **kwargs: Any) -> ChatResult:
+        raise NotImplementedError("Use ainvoke with the asynchronous OpenRouter client")
+
+    def bind_tools(
+        self, tools: Sequence[Any], *, tool_choice: str | None = "auto", **kwargs: Any
+    ) -> Runnable:
+        return self.bind(
+            tools=[convert_to_openai_tool(tool) for tool in tools],
+            tool_choice=tool_choice,
+            **kwargs,
+        )
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "LLM":
@@ -116,44 +172,42 @@ class LLM:
 
     def for_run(self) -> "LLM":
         """Same client and settings, fresh usage counters: one per user request."""
-        return LLM(
-            client=self.client,
-            model=self.model,
-            temperature=self.temperature,
-            reasoning=self.reasoning,
-            cache_dir=self.cache_dir,
-            replay=self.replay,
-        )
+        return self.model_copy(update={"usage": Usage()})
 
-    async def chat(
+    async def _agenerate(
         self,
-        messages: list[dict[str, Any]],
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        *,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
         temperature: float | None = None,
         max_tokens: int = 2500,
         response_format: dict[str, Any] | None = None,
         model: str | None = None,
-        cache: bool = True,
+        replay_allowed: bool = True,
         timeout: float | None = None,
-    ) -> ChatTurn:
-        """`cache=False`: never replayed nor recorded (see the module docstring).
-        `timeout`: per attempt, instead of REQUEST_TIMEOUT_S; not part of the cache key."""
+        **kwargs: Any,
+    ) -> ChatResult:
         request: dict[str, Any] = {
             "model": model or self.model,
-            "messages": messages,
+            "messages": wire_messages(messages),
             "temperature": self.temperature if temperature is None else temperature,
             "max_tokens": max_tokens,
         }
         if tools:
             request["tools"] = tools
-            request["tool_choice"] = "auto"
+            request["tool_choice"] = tool_choice or "auto"
+        if stop:
+            request["stop"] = stop
         if response_format:
             request["response_format"] = response_format
         # OpenRouter extensions travel in extra_body: reasoning on/off and cost accounting.
         effort = {"enabled": False} if self.reasoning == "off" else {"effort": self.reasoning}
         extra_body = {"reasoning": effort, "usage": {"include": True}}
 
-        replay = self.replay and cache
+        replay = self.replay and replay_allowed
         raw = self._cache_get(request) if replay else None
         if raw is not None:
             self.usage.cached_calls += 1
@@ -166,7 +220,9 @@ class LLM:
             if replay:
                 self._cache_put(request, raw)
             self._count(raw)
-        return _parse_turn(raw)
+        msg = raw["choices"][0].get("message") or {}
+        answer = assistant_message(msg.get("content"), _parse_calls(msg))
+        return ChatResult(generations=[ChatGeneration(message=answer)])
 
     async def structured(
         self,
@@ -178,41 +234,51 @@ class LLM:
     ) -> T:
         """Return a validated `schema` instance; feed validation errors back on failure."""
         json_schema = _require_all(schema.model_json_schema())
-        history = [
-            *messages,
-            {
-                "role": "system",
-                "content": "Reply with a single JSON object that matches this JSON Schema. "
-                "No prose, no markdown fences.\n" + json.dumps(json_schema, ensure_ascii=False),
-            },
-        ]
+        # Pass user/source text and the schema as literal messages: JSON braces
+        # and template-like names in a place description must never be expanded.
+        prompt = ChatPromptTemplate.from_messages(
+            [
+                MessagesPlaceholder("request"),
+                SystemMessage(
+                    content="Reply with a single JSON object that matches this JSON Schema. "
+                    "No prose, no markdown fences.\n" + json.dumps(json_schema, ensure_ascii=False)
+                ),
+                MessagesPlaceholder("corrections"),
+            ]
+        )
         response_format = {
             "type": "json_schema",
             "json_schema": {"name": schema.__name__, "schema": json_schema, "strict": False},
         }
-        last_error = ""
-        for _ in range(max_retries + 1):
-            turn = await self.chat(
-                history,
+        chain = (
+            prompt
+            | self.bind(
                 temperature=0,
                 max_tokens=max_tokens,
                 response_format=response_format,
                 timeout=timeout,
             )
-            text = turn.content or ""
+            | StrOutputParser()
+        )
+        corrections: list[BaseMessage] = []
+        last_error = ""
+        for _ in range(max_retries + 1):
+            text = await chain.ainvoke({"request": messages, "corrections": corrections})
+            # Strict JSON decoding is intentional: a partial object can otherwise be
+            # repaired silently and Pydantic defaults would mask missing fields.
             try:
                 return schema.model_validate(json.loads(_extract_json(text)))
             except (json.JSONDecodeError, ValidationError) as e:
                 last_error = str(e)[:1500]
-                history = [
-                    *history,
-                    {"role": "assistant", "content": text},
-                    {
-                        "role": "user",
-                        "content": "That JSON did not validate against the schema:\n"
-                        f"{last_error}\nReturn the corrected JSON object only.",
-                    },
-                ]
+                corrections.extend(
+                    [
+                        AIMessage(content=text),
+                        HumanMessage(
+                            content="That JSON did not validate against the schema:\n"
+                            f"{last_error}\nReturn the corrected JSON object only."
+                        ),
+                    ]
+                )
         raise LLMError(f"model did not return valid {schema.__name__} JSON: {last_error}")
 
     async def _call_with_retries(
@@ -275,10 +341,8 @@ class LLM:
         path.write_text(json.dumps(raw, ensure_ascii=False))
 
 
-def _parse_turn(raw: dict[str, Any]) -> ChatTurn:
-    choice = raw["choices"][0]
-    msg = choice.get("message") or {}
-    calls = [
+def _parse_calls(msg: dict[str, Any]) -> list[ToolCall]:
+    return [
         ToolCall(
             id=tc["id"],
             name=tc["function"]["name"],
@@ -286,13 +350,6 @@ def _parse_turn(raw: dict[str, Any]) -> ChatTurn:
         )
         for tc in (msg.get("tool_calls") or [])
     ]
-    message: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
-    if calls:
-        message["tool_calls"] = [
-            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
-            for c in calls
-        ]
-    return ChatTurn(content=msg.get("content"), tool_calls=calls, message=message)
 
 
 def _require_all(json_schema: dict[str, Any]) -> dict[str, Any]:

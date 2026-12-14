@@ -88,11 +88,11 @@ async def test_a_slow_or_failing_speech_model_is_an_error_the_traveller_can_read
     class SlowLLM:
         usage = SimpleNamespace(cost_usd=0.0)
 
-        async def chat(self, *_: Any, **__: Any) -> None:
+        async def ainvoke(self, *_: Any, **__: Any) -> None:
             await asyncio.sleep(5)
 
     class FailingLLM(SlowLLM):
-        async def chat(self, *_: Any, **__: Any) -> None:
+        async def ainvoke(self, *_: Any, **__: Any) -> None:
             raise LLMError("No endpoints found that support input audio", 404)
 
     monkeypatch.setattr(speech, "STT_TIMEOUT_S", 0.01)

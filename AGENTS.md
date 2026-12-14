@@ -14,13 +14,14 @@ FastAPI + SQLite, vanilla JS UI; README.md has the why.
   brief merging (code, not LLM), questionnaire, domain models.
 - `app/agent/`: every step where the LLM works (brief, outline, researcher + tools, trip
   planner, writer, replanner, memory, speech); all system prompts are in `prompts.py`.
+  `graph.py` is the shared LangGraph loop for the researcher and the trip planner.
   `planner.py` is the synthesizer of a trip of several days; whenever it does not finish,
   `pipeline.py` assembles the days by code, which is also all that runs with
   `TRIP_PLANNER_AGENT=0` (the eval's ablation: `eval/results/<model>-noplanner.*`).
 - `app/planning/`: deterministic optimizer, validator, opening hours, walking geometry and routing.
 - `app/sources/`: open-data clients; all HTTP goes through `sources/http.py` (User-Agent, cache, retries).
   `sources/wikidata.py` scores how well known a found place is (Wikipedia views, Wikidata sitelinks).
-- `app/llm.py`, `config.py`: the only LLM wrapper (no framework) and settings from the environment.
+- `app/llm.py`, `config.py`: the LangChain chat model and settings from the environment.
 - `app/static/`: UI without a build step. `tests/`: offline tests. `eval/`: agent vs one-prompt baseline.
 - `Dockerfile`, `docker-compose*.yml`, `deploy/Caddyfile`, `.github/workflows/ci.yml`: image, deploy, CI.
 

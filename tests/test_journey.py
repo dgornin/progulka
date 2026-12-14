@@ -12,18 +12,19 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 
 import pytest
+from langchain.messages import AIMessage
 
 from app import pipeline
 from app.agent import outline
 from app.agent.outline import draft_days, locate_areas
 from app.agent.tools import ResearchState
-from app.llm import ChatTurn, LLMError
+from app.llm import LLMError
 from app.models import Candidate, DayOutline, GeoPoint, HourWeather, Interest, Place, TripBrief
 from app.planning.geo import haversine_m
 from app.sources import geocode, osm, weather
 from app.sources.geocode import CityInfo
 from app.sources.http import SourceError
-from tests.test_agent import Recorder, call, turn
+from tests.test_agent import Recorder, ScriptedChat, call, turn
 
 CENTER = GeoPoint(lat=55.7963, lon=49.1088, label="Казанский кремль")
 # Six kilometres south: within a day's reach of its own start, but too far for the
@@ -52,7 +53,7 @@ P = {p.id: p for p in [*CENTRE_PLACES, *OLD_TOWN_PLACES]}
 SEARCH = {"categories": ["museum", "cafe"], "radius_m": 1000}
 
 
-class TripLLM:
+class TripLLM(ScriptedChat):
     """A scripted LLM for days that run in parallel: the agent's turns are scripted per
     day (read from the date in the research task) and the trip planner's on their own,
     an exception among them is raised, structured replies per schema, and the writer
@@ -60,9 +61,9 @@ class TripLLM:
 
     def __init__(
         self,
-        turns: dict[date, list[ChatTurn | Exception]],
+        turns: dict[date, list[AIMessage | Exception]],
         structured: dict[str, list[Any]],
-        planner: list[ChatTurn | Exception] = (),
+        planner: list[AIMessage | Exception] = (),
     ):
         self.turns = turns
         self.structured_replies = structured
@@ -72,14 +73,14 @@ class TripLLM:
 
     async def chat(self, messages, tools=None, **_):
         if any(tool["function"]["name"] == "finish_plan" for tool in tools or []):
-            self.seen.append(("planner", json.loads(json.dumps(messages))))
+            self.seen.append(("planner", messages))
             reply = self.planner.pop(0)
             if isinstance(reply, Exception):
                 raise reply
             return reply
         day = date.fromisoformat(re.search(r"Date: (\d{4}-\d{2}-\d{2})", messages[1]["content"])[1])
         self.days.append(day)
-        self.seen.append(("chat", json.loads(json.dumps(messages))))
+        self.seen.append(("chat", messages))
         await asyncio.sleep(0)  # a real call yields to the other days
         reply = self.turns[day].pop(0)
         if isinstance(reply, Exception):
@@ -189,7 +190,7 @@ def _shortlist(ids: list[int], interest: str) -> list:
     ]
 
 
-def _day_turns(ids: list[int], interest: str) -> list[ChatTurn]:
+def _day_turns(ids: list[int], interest: str) -> list[AIMessage]:
     return [
         turn(call("search_osm", **SEARCH)),
         turn(*_shortlist(ids, interest), call("finish_research", summary="готово")),
@@ -693,7 +694,7 @@ PLANNED = [
 ]
 
 
-def _two_days_llm(planner: list[ChatTurn | Exception]) -> TripLLM:
+def _two_days_llm(planner: list[AIMessage | Exception]) -> TripLLM:
     return TripLLM(
         turns={DAY: _day_turns([1, 2, 3, 4], "история"), RAINY: _day_turns([3, 4, 5, 6], "кофе")},
         structured={"BriefDraft": [{**BRIEF_REPLY, "days": 2}], "OutlineDraft": [TWO_DAYS_OUTLINE]},

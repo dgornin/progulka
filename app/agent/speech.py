@@ -38,12 +38,12 @@ async def transcribe(llm: LLM, audio_wav_b64: str) -> tuple[str, float]:
     ]
     try:
         async with asyncio.timeout(STT_TIMEOUT_S):
-            turn = await llm.chat(
+            turn = await llm.ainvoke(
                 messages,
                 temperature=0,
                 max_tokens=MAX_TRANSCRIPT_TOKENS,
                 model=settings.stt_model,
-                cache=False,  # a recording never repeats: storing it would only keep it
+                replay_allowed=False,  # a recording never repeats: storing it would only keep it
             )
     except TimeoutError as e:
         raise PipelineError("Распознавание речи не ответило вовремя, попробуйте ещё раз") from e
